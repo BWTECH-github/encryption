@@ -30,6 +30,7 @@ namespace OCA\Encryption;
 
 use OC\Encryption\Exceptions\DecryptionFailedException;
 use OC\Files\View;
+use OC\HintException;
 use OCA\Encryption\Crypto\Encryption;
 use OCA\Encryption\Exceptions\PrivateKeyMissingException;
 use OCA\Encryption\Exceptions\PublicKeyMissingException;
@@ -148,7 +149,12 @@ class KeyManager {
 
 	public function checkRecoveryPassword(string $password): bool {
 		$recoveryKey = $this->keyStorage->getSystemUserKey($this->recoveryKeyId . '.privateKey', Encryption::ID);
-		$decryptedRecoveryKey = $this->crypt->decryptPrivateKey($recoveryKey, $password);
+		try {
+			$decryptedRecoveryKey = $this->crypt->decryptPrivateKey($recoveryKey, $password);
+		} catch (HintException $e) {
+			// Falsches oder leeres Kennwort: die Signaturprüfung des Schlüssels scheitert mit „Bad Signature“
+			return false;
+		}
 
 		if ($decryptedRecoveryKey) {
 			return true;

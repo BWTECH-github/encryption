@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.3] - 2026-11-26
+
+### Behoben
+- Benutzerschlüssel mit Wiederherstellungsschlüssel: Admins können das Kennwort von Konten ohne Wiederherstellung wieder zurücksetzen, statt auf der Fehlerseite „ungültige Signatur“ zu landen. Ein falsches Wiederherstellungskennwort wird gemeldet (beim Zurücksetzen und beim Ändern des Wiederherstellungskennworts).
+
 ## [3.0.2] - 2026-11-13
 
 ### Geändert

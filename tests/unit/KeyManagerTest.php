@@ -163,6 +163,18 @@ class KeyManagerTest extends TestCase {
 		$this->assertTrue($this->instance->checkRecoveryPassword('pass'));
 	}
 
+	public function testCheckRecoveryKeyPasswordWrong() {
+		$this->keyStorageMock->expects($this->any())
+			->method('getSystemUserKey')
+			->willReturn('recoveryKey');
+		// Falsches Kennwort: Crypt meldet die gescheiterte Signaturprüfung als Ausnahme
+		$this->cryptMock->expects($this->once())
+			->method('decryptPrivateKey')
+			->willThrowException(new \OC\HintException('Bad Signature'));
+
+		$this->assertFalse($this->instance->checkRecoveryPassword('falsch'));
+	}
+
 	public function testSetPublicKey() {
 		$this->keyStorageMock->expects($this->any())
 			->method('setUserKey')
