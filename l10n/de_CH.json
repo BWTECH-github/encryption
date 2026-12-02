@@ -61,6 +61,9 @@
     "Enable password recovery:" : "Passwortwiederherstellung aktivieren:",
     "Enabling this option will allow you to reobtain access to your encrypted files in case of password loss" : "Wenn Du diese Option aktivierst, kannst Du Deine verschlüsselten Dateien wiederherstellen, falls Du Dein Passwort vergisst",
     "Enabled" : "Aktiviert",
-    "Disabled" : "Deaktiviert"
+    "Disabled" : "Deaktiviert",
+    "User Specific Key encryption module is deprecated. See the <a target=\"_blank\" rel=\"noreferrer\" href=\"%s\">server release notes ↗</a> for more information." : "Das benutzerspezifische Verschlüsselungsmodul wird nicht mehr unterstützt. Mehr Informationen dazu gibt es in den <a target=\"_blank\" rel=\"noreferrer\" href=\"%s\">Server Release Notes ↗</a>. ",
+    "Server-side encryption is not enabled. There is nothing to configure here." : "Die serverseitige Verschlüsselung ist nicht aktiviert. Hier gibt es nichts einzustellen.",
+    "Server-side encryption is active and your files are encrypted transparently. No personal settings are required." : "Die serverseitige Verschlüsselung ist aktiv und Deine Dateien werden transparent verschlüsselt. Es sind keine persönlichen Einstellungen erforderlich."
 },"pluralForm" :"nplurals=2; plural=(n != 1);"
 }
