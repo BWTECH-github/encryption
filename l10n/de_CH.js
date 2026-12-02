@@ -68,6 +68,6 @@ OC.L10N.register(
     "Key type" : "Schlüsselart",
     "Recovery key" : "Wiederherstellungsschlüssel",
     "Change recovery key password" : "Passwort des Wiederherstellungsschlüssels ändern",
-    "Server-side encryption is active and your files are encrypted transparently. No personal settings are required." : "Die serverseitige Verschlüsselung ist aktiv und Ihre Dateien werden transparent verschlüsselt. Es sind keine persönlichen Einstellungen erforderlich."
+    "Server-side encryption is active and your files are encrypted transparently. No personal settings are required." : "Die serverseitige Verschlüsselung ist aktiv und Deine Dateien werden transparent verschlüsselt. Es sind keine persönlichen Einstellungen erforderlich."
 },
 "nplurals=2; plural=(n != 1);");
