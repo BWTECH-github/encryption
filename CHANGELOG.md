@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.6] - 2026-12-27
+
+### Behoben
+- Wer beim Einschalten der Verschlüsselung angemeldet war, sah auf jeder Seite weiter die Aufforderung, sich ab- und wieder anzumelden. Mit Hauptschlüssel ist das seit 3.0.5 nicht mehr nötig, der Hinweis erscheint nur noch mit Benutzerschlüsseln.
+
 ## [3.0.5] - 2026-12-27
 
 Verhindert mehrere Fälle, in denen Dateien verloren gingen, obwohl „gespeichert“ gemeldet wurde. Bitte bald einspielen, auf jeden Fall vor `encryption:encrypt-all` und `encryption:recreate-master-key`.

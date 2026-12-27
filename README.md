@@ -155,7 +155,8 @@ oder versendet sie per E-Mail; bestehende Versionen und Dateien im Papierkorb
 werden dabei nicht verschluesselt.
 
 Jede Datei liegt während der Umwandlung doppelt vor, die verschlüsselte Kopie
-ist bis zu 35 Prozent größer. Fehlt der Platz auf der Platte oder im Kontingent
+ist gut 1 Prozent größer (35 Prozent mit `encryption.use_legacy_encoding`).
+Fehlt der Platz auf der Platte oder im Kontingent
 des Benutzers, bleibt die Datei unverschlüsselt und unverändert. Der Befehl
 nennt am Ende alle ausgelassenen Dateien und endet mit einem Fehler (ab 3.0.5).
 Nach dem Freiräumen oder dem Anheben des Kontingents einfach noch einmal
@@ -424,7 +425,7 @@ wurde, scheitert dann mit „Bad Signature“. Abhilfe ist
 
 | Symptom | Ursache | Abhilfe |
 |---------|---------|---------|
-| Panel meldet "Die Verschluesselung-App ist aktiviert, aber Deine Schluessel sind nicht initialisiert." | Die Schluessel wurden in dieser Sitzung nicht initialisiert | Abmelden und neu anmelden |
+| Panel meldet "Die Verschluesselung-App ist aktiviert, aber Deine Schluessel sind nicht initialisiert." | Betrieb mit Benutzerschlüsseln, und die Schlüssel dieser Sitzung sind nicht geladen. Mit Hauptschlüssel erscheint der Hinweis ab 3.0.6 nicht mehr | Abmelden und neu anmelden |
 | Nutzer meldet "Dein Passwort fuer Deinen privaten Schluessel stimmt nicht mehr mit Deinem Loginpasswort ueberein." | Passwort wurde ohne Wiederherstellungsschluessel fremd gesetzt | Unter Persoenlich > Verschluesselung "Altes Login Passwort" und "Aktuelles Passwort" eintragen |
 | Download bricht mit Signaturfehler ab | Versionsangabe der Datei passt nicht zum Inhalt, etwa nach einer Ruecksicherung | `occ encryption:fix-encrypted-version <benutzer>` |
 | `MultiKeyDecryptException: multikeydecrypt with share key failed` | Bis 2.0.8: Der Schlüssel wurde mit RC4 versiegelt (Vorgänger-App bis 1.6), OpenSSL 3 führt RC4 nur im Legacy-Provider. Ab 2.0.9 öffnet die App solche Umschläge selbst; bleibt der Fehler, passt der private Schlüssel nicht zum Umschlag (etwa `secret` oder Schlüsselablage nicht mit umgezogen) | App auf mindestens 2.0.9 bringen; sonst `secret` und `files_encryption/` der Altinstanz prüfen |

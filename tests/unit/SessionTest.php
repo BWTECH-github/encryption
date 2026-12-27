@@ -179,6 +179,33 @@ class SessionTest extends TestCase {
 		$this->assertEmpty(self::$tempStorage);
 	}
 
+	public static function sessionsFromBeforeSwitchingOn(): array {
+		return [
+			'master key' => [['useMasterKey' => '1'], Session::INIT_SUCCESSFUL],
+			'user keys' => [['userSpecificKey' => '1'], Session::NOT_INITIALIZED],
+			'no key type yet' => [[], null],
+		];
+	}
+
+	/**
+	 * Mit dem Hauptschlüssel kann weiterarbeiten, wer beim Einschalten schon angemeldet war
+	 *
+	 * @dataProvider sessionsFromBeforeSwitchingOn
+	 */
+	public function testOnlyUserKeysNeedANewLogin(array $values, ?string $expected) {
+		unset(self::$tempStorage['encryptionInitialized']);
+		$appConfig = $this->createMock(\OCP\IAppConfig::class);
+		$appConfig->method('getValue')->willReturnCallback(static function ($app, $key, $default = null) use ($values) {
+			return $values[$key] ?? $default;
+		});
+		$this->overwriteService('AppConfig', $appConfig);
+		try {
+			$this->assertSame($expected, $this->instance->getStatus());
+		} finally {
+			$this->restoreService('AppConfig');
+		}
+	}
+
 	/**
 	 *
 	 */
