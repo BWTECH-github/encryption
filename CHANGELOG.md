@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.5] - 2026-12-27
+
+Verhindert mehrere Fälle, in denen Dateien verloren gingen, obwohl „gespeichert“ gemeldet wurde. Bitte bald einspielen, auf jeden Fall vor `encryption:encrypt-all` und `encryption:recreate-master-key`.
+
+### Behoben
+- Verschlüsselung im laufenden Betrieb einschalten: Kamen in diesem Augenblick mehrere Anfragen an, legte jede einen eigenen Hauptschlüssel an, und Dateien aus den ersten Sekunden ließen sich nie wieder öffnen. Jetzt entsteht genau ein Schlüsselpaar, alle anderen Anfragen warten darauf. Dasselbe gilt für die Schlüssel eines Kontos bei seiner ersten Anmeldung.
+- `occ encryption:encrypt-all`: Reichte der Platz auf der Platte oder im Kontingent nicht für die verschlüsselte Kopie, ersetzte eine abgeschnittene Kopie das Original. Solche Dateien bleiben jetzt unverändert. Der Befehl macht mit den übrigen weiter, nennt am Ende alle ausgelassenen und meldet keinen Erfolg.
+- `occ encryption:recreate-master-key`: Der Befehl löschte die alten Schlüssel auch dann, wenn sich einzelne Dateien nicht entschlüsseln ließen, etwa bei vollem Kontingent oder nicht erreichbarem Speicher. Diese Dateien waren verloren. Jetzt bleibt der alte Hauptschlüssel, bis keine Datei ihn mehr braucht, und der Befehl nennt die betroffenen Dateien.
+- `occ encryption:fix-encrypted-version`: Eine Datei, die sich gar nicht lesen lässt, beendet nicht mehr den ganzen Lauf.
+- Volle Platte: Beim Überschreiben einer Datei bleiben mit Hauptschlüssel die vorhandenen Schlüssel unberührt. Beim Teilen mit Benutzerschlüsseln werden die alten erst entfernt, wenn die neuen vollständig gespeichert sind. Vorher konnte beides die Datei unlesbar machen.
+- Wer beim Einschalten der Verschlüsselung schon angemeldet war, konnte neue Dateien bis zur nächsten Anmeldung nicht lesen, und beim wiederholten Speichern im Texteditor ging die Datei verloren. Mit Hauptschlüssel ist keine neue Anmeldung mehr nötig, auch Hintergrundaufgaben kommen an die Dateien.
+- Fehlt der Hauptschlüssel, weil etwa der Speicher kurz nicht eingehängt ist, legt die App keinen neuen an die Stelle des alten. Sie schreibt eine Fehlermeldung ins Protokoll und lehnt neue Dateien ab, bis er wieder da ist.
+- Konten mit rein numerischem Namen: Teilen und Speichern mit Benutzerschlüsseln endet nicht mehr mit einem TypeError.
+
 ## [3.0.4] - 2026-12-02
 
 ### Fixed

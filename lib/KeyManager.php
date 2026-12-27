@@ -39,8 +39,11 @@ use OCP\Encryption\Keys\IStorage;
 use OCP\IConfig;
 use OCP\ILogger;
 use OCP\IUserSession;
+use OCP\Lock\LockedException;
 
 class KeyManager {
+	/** @var array<string, string> geöffnete Hauptschlüssel nach Kennung, denn eine Anfrage liest oft viele Dateien */
+	private array $masterPrivateKeys = [];
 	private string $recoveryKeyId;
 	private string $publicShareKeyId;
 	private string $masterKeyId;
@@ -58,7 +61,8 @@ class KeyManager {
 		?IUserSession $userSession,
 		protected readonly Session $session,
 		private readonly ILogger $log,
-		private readonly Util $util
+		private readonly Util $util,
+		private readonly KeyPairGuard $keyPairGuard
 	) {
 		// App-Werte als Zeichenkette lesen: appconfig.configvalue darf NULL sein
 		// (etwa in übernommenen Datenbanken), die Eigenschaften sind string.
@@ -84,22 +88,12 @@ class KeyManager {
 	 * check if key pair for public link shares exists, if not we create one
 	 */
 	public function validateShareKey(): void {
-		$shareKey = $this->getPublicShareKey();
-		if (empty($shareKey)) {
-			$keyPair = $this->crypt->createKeyPair();
-
-			// Save public key
-			$this->keyStorage->setSystemUserKey(
-				$this->publicShareKeyId . '.publicKey',
-				$keyPair['publicKey'],
-				Encryption::ID
-			);
-
+		$this->ensureSystemKeyPair(
+			$this->publicShareKeyId,
+			fn (): string => $this->getPublicShareKey(),
 			// Encrypt private key empty passphrase
-			$encryptedKey = $this->crypt->encryptPrivateKey($keyPair['privateKey'], '');
-			$header = $this->crypt->generateHeader();
-			$this->setSystemPrivateKey($this->publicShareKeyId, $header . $encryptedKey);
-		}
+			fn (string $privateKey) => $this->crypt->encryptPrivateKey($privateKey, '')
+		);
 	}
 
 	/**
@@ -110,22 +104,67 @@ class KeyManager {
 			return;
 		}
 
-		$masterKey = $this->getPublicMasterKey();
-		if (empty($masterKey)) {
-			$keyPair = $this->crypt->createKeyPair();
-
-			// Save public key
-			$this->keyStorage->setSystemUserKey(
-				$this->masterKeyId . '.publicKey',
-				$keyPair['publicKey'],
-				Encryption::ID
-			);
-
+		$this->ensureSystemKeyPair(
+			$this->masterKeyId,
+			fn (): string => $this->getPublicMasterKey(),
 			// Encrypt private key with system password
-			$encryptedKey = $this->crypt->encryptPrivateKey($keyPair['privateKey'], $this->getMasterKeyPassword(), $this->masterKeyId);
-			$header = $this->crypt->generateHeader();
-			$this->setSystemPrivateKey($this->masterKeyId, $header . $encryptedKey);
+			fn (string $privateKey) => $this->crypt->encryptPrivateKey($privateKey, $this->getMasterKeyPassword(), $this->masterKeyId)
+		);
+	}
+
+	/**
+	 * Schlüsselpaar des Systems anlegen, wenn es noch keins gibt.
+	 *
+	 * Fehlt eines, das es schon gab, entsteht kein neues: Es käme an die Stelle des alten, und keine der damit
+	 * verschlüsselten Dateien ließe sich je wieder öffnen – dabei war vielleicht nur der Speicher kurz weg.
+	 *
+	 * @param callable(): string $getPublicKey
+	 * @param callable(string): (string|false) $encryptPrivateKey
+	 */
+	private function ensureSystemKeyPair(string $keyId, callable $getPublicKey, callable $encryptPrivateKey): void {
+		if (!empty($getPublicKey())) {
+			$this->keyPairGuard->markAsCreated($keyId);
+			return;
 		}
+		if ($this->keyPairGuard->isMarkedAsCreated($keyId)) {
+			$this->logMissingKeyPair($keyId);
+			return;
+		}
+		try {
+			$this->keyPairGuard->runExclusively($keyId, function () use ($keyId, $getPublicKey, $encryptPrivateKey): void {
+				if (!empty($getPublicKey())) {
+					return;
+				}
+				if ($this->keyPairGuard->wasCreatedMeanwhile($keyId)) {
+					$this->logMissingKeyPair($keyId);
+					return;
+				}
+				$keyPair = $this->crypt->createKeyPair();
+				$encryptedKey = \is_array($keyPair) ? $encryptPrivateKey($keyPair['privateKey']) : false;
+				// Der öffentliche Schlüssel kommt zuletzt, an ihm erkennen alle anderen das fertige Paar. Stünde er
+				// allein da, etwa nach einer vollen Platte, ließe sich nichts öffnen, was damit verschlüsselt wird.
+				if ($encryptedKey === false
+					|| !$this->setSystemPrivateKey($keyId, $this->crypt->generateHeader() . $encryptedKey)
+					|| !$this->keyStorage->setSystemUserKey($keyId . '.publicKey', $keyPair['publicKey'], Encryption::ID)) {
+					$this->log->error('Could not create the encryption key pair "{keyId}".', ['app' => 'encryption', 'keyId' => $keyId]);
+					return;
+				}
+				$this->keyPairGuard->markAsCreated($keyId);
+			});
+		} catch (LockedException $e) {
+			$this->log->warning(
+				'Another request has not finished creating the encryption key pair "{keyId}" yet.',
+				['app' => 'encryption', 'keyId' => $keyId]
+			);
+		}
+	}
+
+	private function logMissingKeyPair(string $keyId): void {
+		$this->log->error(
+			'The encryption key pair "{keyId}" was created earlier but cannot be found. No new one is created, because it could not open the existing files. '
+			. 'If this message persists, restore the folder files_encryption from your backup.',
+			['app' => 'encryption', 'keyId' => $keyId]
+		);
 	}
 
 	public function recoveryKeyExists(): bool {
@@ -168,18 +207,18 @@ class KeyManager {
 		if ($uid === '' || $password === '') {
 			return false;
 		}
-		// Save Public Key
-		$this->setPublicKey($uid, $keyPair['publicKey']);
-
 		$encryptedKey = $this->crypt->encryptPrivateKey($keyPair['privateKey'], $password, $uid);
-
-		$header = $this->crypt->generateHeader();
-
-		if ($encryptedKey) {
-			$this->setPrivateKey($uid, $header . $encryptedKey);
-			return true;
+		if (!$encryptedKey || !$this->setPrivateKey($uid, $this->crypt->generateHeader() . $encryptedKey)) {
+			return false;
 		}
-		return false;
+
+		// Save Public Key
+		if (!$this->setPublicKey($uid, $keyPair['publicKey'])) {
+			// Mit einem halben Paar käme das Konto nicht mehr an seine Dateien, ohne entsteht es bei der nächsten Anmeldung
+			$this->deletePrivateKey($uid);
+			return false;
+		}
+		return true;
 	}
 
 	public function setRecoveryKey(string $password, array $keyPair): bool {
@@ -227,8 +266,37 @@ class KeyManager {
 	public function setAllFileKeys(string $path, array $keys): void {
 		$this->setFileKey($path, $keys['data']);
 		foreach ($keys['keys'] as $uid => $keyFile) {
-			$this->setShareKey($path, $uid, $keyFile);
+			$this->setShareKey($path, (string)$uid, $keyFile);
 		}
+	}
+
+	/**
+	 * Alle Schlüssel einer vorhandenen Datei austauschen. Die alten bleiben, bis die neuen vollständig gespeichert sind:
+	 * Vorher gelöscht, wäre die Datei verloren, wenn die Platte gerade voll ist.
+	 */
+	public function replaceAllFileKeys(string $path, array $keys): void {
+		// Lange Dateinamen gekürzt, mehr als 255 Zeichen nimmt kein Dateisystem
+		$name = \mb_strcut(\substr($path, (int)\strrpos($path, '/') + 1), 0, 200, 'UTF-8');
+		$previous = \dirname($path) . '/' . $name . '.keys' . \random_int(0, \mt_getrandmax()) . '.old';
+		if (!$this->keyStorage->renameKeys($path, $previous)) {
+			throw new \RuntimeException('Could not replace the encryption keys of the file');
+		}
+		try {
+			$this->setAllFileKeys($path, $keys);
+			if ($this->getEncryptedFileKey($path) !== $keys['data']) {
+				throw new \RuntimeException('Could not store the encryption keys of the file');
+			}
+			foreach ($keys['keys'] as $uid => $keyFile) {
+				if ($this->getShareKey($path, (string)$uid) !== $keyFile) {
+					throw new \RuntimeException('Could not store the encryption keys of the file');
+				}
+			}
+		} catch (\Throwable $e) {
+			$this->deleteAllFileKeys($path);
+			$this->keyStorage->renameKeys($previous, $path);
+			throw $e;
+		}
+		$this->deleteAllFileKeys($previous);
 	}
 
 	/**
@@ -354,9 +422,9 @@ class KeyManager {
 		if ($this->util->isMasterKeyEnabled()) {
 			$uid = $this->getMasterKeyId();
 			$shareKey = $this->getShareKey($path, $uid);
-			if ($publicAccess) {
-				$privateKey = $this->getSystemPrivateKey($uid);
-				$privateKey = $this->crypt->decryptPrivateKey($privateKey, $this->getMasterKeyPassword(), $uid);
+			if ($publicAccess || !$this->session->isPrivateKeySet()) {
+				// Auch Sitzungen von vor dem Einschalten, Hintergrundaufgaben und occ kennen den Hauptschlüssel nicht
+				$privateKey = $this->getMasterPrivateKey();
 			} else {
 				// when logged in, the master key is already decrypted in the session
 				$privateKey = $this->session->getPrivateKey();
@@ -381,6 +449,23 @@ class KeyManager {
 		}
 
 		return '';
+	}
+
+	/**
+	 * Privater Hauptschlüssel, mit dem Kennwort aus der config.php geöffnet
+	 *
+	 * @return string|false
+	 */
+	private function getMasterPrivateKey(): string|false {
+		$masterKeyId = $this->getMasterKeyId();
+		if (!isset($this->masterPrivateKeys[$masterKeyId])) {
+			$privateKey = $this->crypt->decryptPrivateKey($this->getSystemPrivateKey($masterKeyId), $this->getMasterKeyPassword(), $masterKeyId);
+			if (!$privateKey) {
+				return false;
+			}
+			$this->masterPrivateKeys[$masterKeyId] = $privateKey;
+		}
+		return $this->masterPrivateKeys[$masterKeyId];
 	}
 
 	/**
@@ -483,7 +568,11 @@ class KeyManager {
 		throw new PublicKeyMissingException($userId);
 	}
 
+	/**
+	 * Wie bei getMasterKeyId(): Nach dem Neuanlegen der Schlüssel gilt eine andere Kennung als beim Start des Prozesses
+	 */
 	public function getPublicShareKeyId(): string {
+		$this->publicShareKeyId = (string)$this->config->getAppValue('encryption', 'publicShareKeyId');
 		return $this->publicShareKeyId;
 	}
 
@@ -491,11 +580,11 @@ class KeyManager {
 	 * get public key for public link shares
 	 */
 	public function getPublicShareKey(): string {
-		return $this->keyStorage->getSystemUserKey($this->publicShareKeyId . '.publicKey', Encryption::ID);
+		return $this->keyStorage->getSystemUserKey($this->getPublicShareKeyId() . '.publicKey', Encryption::ID);
 	}
 
 	public function backupAllKeys(string $purpose, bool $timestamp = true, bool $includeUserKeys = true): void {
-//		$backupDir = $this->keyStorage->;
+		//		$backupDir = $this->keyStorage->;
 	}
 
 	/**
@@ -609,7 +698,7 @@ class KeyManager {
 	 * get public master key
 	 */
 	public function getPublicMasterKey(): string {
-		return $this->keyStorage->getSystemUserKey($this->masterKeyId . '.publicKey', Encryption::ID);
+		return $this->keyStorage->getSystemUserKey($this->getMasterKeyId() . '.publicKey', Encryption::ID);
 	}
 
 	/**

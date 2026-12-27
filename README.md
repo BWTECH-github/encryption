@@ -31,7 +31,7 @@ Bestehende Dateien werden erst durch einen ausdruecklichen Lauf
 
 | Komponente        | Anforderung                                      |
 |-------------------|--------------------------------------------------|
-| owncloud.online   | 10.12 bis 11 (`appinfo/info.xml`)                |
+| owncloud.online   | 11.1 (`appinfo/info.xml`)                        |
 | PHP               | 8.4 oder neuer                                    |
 | PHP-Erweiterung   | `openssl`                                         |
 | `secret`          | muss in `config/config.php` gesetzt sein          |
@@ -133,8 +133,9 @@ Kommandozeile entspricht das:
 sudo -u www-data php8.4 occ config:app:set encryption useMasterKey --value 1
 ```
 
-Nach dem Umschalten muessen sich alle Benutzer neu anmelden, damit ihre
-Schluessel in der Sitzung initialisiert werden.
+Mit dem Hauptschlüssel können alle einfach weiterarbeiten (ab 3.0.5). Mit
+Benutzerschlüsseln müssen sich alle Benutzer neu anmelden, damit ihre Schlüssel
+in der Sitzung initialisiert werden.
 
 ## Alle Dateien verschluesseln und wieder entschluesseln
 
@@ -152,6 +153,13 @@ Benutzerschluesselbetrieb erzeugt der Lauf zuvor fuer jeden Benutzer ein
 Schluesselpaar mit einem generierten Passwort und gibt die Passwortliste aus
 oder versendet sie per E-Mail; bestehende Versionen und Dateien im Papierkorb
 werden dabei nicht verschluesselt.
+
+Jede Datei liegt während der Umwandlung doppelt vor, die verschlüsselte Kopie
+ist bis zu 35 Prozent größer. Fehlt der Platz auf der Platte oder im Kontingent
+des Benutzers, bleibt die Datei unverschlüsselt und unverändert. Der Befehl
+nennt am Ende alle ausgelassenen Dateien und endet mit einem Fehler (ab 3.0.5).
+Nach dem Freiräumen oder dem Anheben des Kontingents einfach noch einmal
+starten, schon verschlüsselte Dateien überspringt er.
 
 ```bash
 sudo -u www-data php8.4 occ encryption:decrypt-all
@@ -301,6 +309,17 @@ verschluesselt anschliessend wieder alles damit. Bricht mit einem Hinweis ab,
 wenn der Hauptschluesselbetrieb nicht aktiv ist. Alle Benutzer muessen sich
 danach neu anmelden.
 
+Während des Laufs darf niemand arbeiten, schalten Sie vorher den
+Einzelbenutzermodus ein (`occ maintenance:singleuser --on`). Lassen sich
+Dateien nicht entschlüsseln, bleibt der alte Hauptschlüssel, und der Befehl
+nennt die Dateien (ab 3.0.5). Häufigste Ursache ist zu wenig Platz: Jede Datei
+liegt während der Umwandlung doppelt vor und muss auch in das Kontingent des
+Benutzers passen. Kontingente gegebenenfalls für die Dauer des Laufs anheben.
+Beschädigte Dateien repariert oft `occ encryption:fix-encrypted-version
+<Benutzer>`. Frühere Versionen und gelöschte Dateien, die niemand mehr braucht,
+entfernen `occ versions:cleanup <Benutzer>` und `occ trashbin:cleanup
+<Benutzer>`.
+
 | Option      | Bedeutung                              |
 |-------------|----------------------------------------|
 | `-y, --yes` | Rueckfrage ueberspringen               |
@@ -413,6 +432,7 @@ wurde, scheitert dann mit „Bad Signature“. Abhilfe ist
 | OAuth2-Bearer: HTTP 403/503 „Encryption not ready: Private Key missing …“ | Benutzerschlüsselbetrieb: Der private Schlüssel braucht das Anmeldekennwort, das OAuth2/OpenID Connect nicht mitliefert | Hauptschlüsselbetrieb verwenden (siehe „Benutzerschluessel“) |
 | Log: „No encryption key pair created for user …: the login carried no password“, danach HTTP 503 „Public Key missing for user …“ | Erste Anmeldung eines Nutzers ohne Kennwort im Benutzerschlüsselbetrieb | Einmal mit Kennwort anmelden oder Hauptschlüsselbetrieb verwenden |
 | `Can not get secret from ownCloud instance` | `secret` fehlt in `config/config.php` | Wert wiederherstellen; ohne ihn ist der Hauptschluessel nicht zu oeffnen |
+| Log: „The encryption key pair … was created earlier but cannot be found“, Hochladen endet mit HTTP 500 oder 503 | Der Ordner `files_encryption` fehlt oder ist nicht lesbar, etwa weil ein Speicher nicht eingehängt ist. Ab 3.0.5 entsteht dann absichtlich kein neuer Hauptschlüssel, er könnte die vorhandenen Dateien nicht öffnen | Speicher einhängen, Rechte prüfen oder den Ordner aus der Sicherung zurückspielen. Nur wenn es keine verschlüsselten Dateien mehr gibt: `occ config:app:delete encryption masterKeyId` und `occ config:app:delete encryption publicShareKeyId`, danach entsteht ein neues Schlüsselpaar |
 | `Master key is not enabled.` bei `recreate-master-key` | App-Wert `useMasterKey` steht nicht auf `1` | Betriebsart im Panel waehlen oder `config:app:set encryption useMasterKey --value 1` |
 | `hsm.url not set` | HSM-Befehl ohne konfigurierten Dienst aufgerufen | `hsm.url` setzen oder den Befehl nicht verwenden |
 | Log: "Unsupported cipher (…) defined in config.php supported. Falling back to AES-256-CTR" | `cipher` in `config.php` wird nicht unterstuetzt | einen der vier unterstuetzten Cipher eintragen |

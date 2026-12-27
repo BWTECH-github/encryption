@@ -30,6 +30,7 @@ use OCA\Encryption\Crypto\Crypt;
 use OCA\Encryption\Crypto\CryptHSM;
 use OCA\Encryption\Crypto\EncryptAll;
 use OCA\Encryption\Factory\EncDecAllFactory;
+use OCA\Encryption\KeyPairGuard;
 use OCA\Encryption\Session;
 use OCA\Encryption\Util;
 use OCP\Encryption\Keys\IStorage;
@@ -93,7 +94,8 @@ class EncDecAllFactoryTest extends TestCase {
 			$this->encSession,
 			$this->cryptHSM,
 			$this->crypt,
-			$this->userSession
+			$this->userSession,
+			$this->createMock(KeyPairGuard::class)
 		);
 	}
 

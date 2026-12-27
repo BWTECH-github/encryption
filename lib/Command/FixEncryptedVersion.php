@@ -211,6 +211,14 @@ class FixEncryptedVersion extends Command {
 				return $this->correctEncryptedVersion($path, $output, $incrRange);
 			}
 			return false;
+		} catch (\Throwable $e) {
+			// Etwa eine Datei, die nur als verschlüsselt vermerkt ist: owncloud.online berichtigt den Eintrag ab 11.1.5 beim
+			// ersten Zugriff und lehnt nur diesen ab. Bis 11.1.4 endete der ganze Lauf an einer solchen Datei.
+			if ($ignoreCorrectEncVersionCall === true) {
+				return $this->verifyFileContent($path, $output, $incrRange, false);
+			}
+			$output->writeln("<error>Could not read file $path: {$e->getMessage()}</error>");
+			return false;
 		}
 	}
 

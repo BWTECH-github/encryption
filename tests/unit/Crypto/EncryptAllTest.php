@@ -408,7 +408,7 @@ class EncryptAllTest extends TestCase {
 		\OC::$server->getUserFolder($userName);
 
 		$view = new View("/{$userName}/files");
-		$view->touch('bar.txt');
+		$view->file_put_contents('bar.txt', 'content');
 		$oldFileInfo = $view->getFileInfo('bar.txt');
 
 		/** @var EncryptAll  | \PHPUnit\Framework\MockObject\MockObject  $encryptAll */
@@ -417,7 +417,7 @@ class EncryptAllTest extends TestCase {
 				[
 					$this->setupUser,
 					$this->userManager,
-					$this->view,
+					new View('/'),
 					$this->keyManager,
 					$this->util,
 					$this->config,
@@ -437,6 +437,125 @@ class EncryptAllTest extends TestCase {
 		$view1 = new View('/');
 		$fileInfo = $view1->getFileInfo("/{$userName}/files/bar.txt");
 		$this->assertEquals($fileInfo->getId(), $oldFileInfo->getId());
+		$this->assertSame('content', $view->file_get_contents('bar.txt'));
+		$this->assertSame(['bar.txt'], \array_map(static fn ($file) => $file->getName(), \array_values(\array_filter(
+			$view->getDirectoryContent(''),
+			static fn ($file) => \str_starts_with($file->getName(), 'bar')
+		))));
+	}
+
+	/**
+	 * @return EncryptAll | \PHPUnit\Framework\MockObject\MockObject
+	 */
+	private function getEncryptAll(array $mockedMethods) {
+		return $this->getMockBuilder(EncryptAll::class)
+			->setConstructorArgs([
+				$this->setupUser,
+				$this->userManager,
+				$this->view,
+				$this->keyManager,
+				$this->util,
+				$this->config,
+				$this->mailer,
+				$this->l,
+				$this->questionHelper,
+				$this->secureRandom
+			])
+			->onlyMethods($mockedMethods)
+			->getMock();
+	}
+
+	public function dataIncompleteCopies() {
+		return [
+			'copy is refused' => [false, true, 'Could not write the encrypted copy'],
+			'copy fails' => [new \RuntimeException('Disk is full'), true, 'Disk is full'],
+			'copy cannot replace the file' => [true, false, 'Could not replace the file'],
+		];
+	}
+
+	/**
+	 * Vorher trat auch eine abgeschnittene Kopie an die Stelle des Originals.
+	 *
+	 * @dataProvider dataIncompleteCopies
+	 */
+	public function testEncryptFileKeepsTheOriginal($copy, bool $rename, string $expectedMessage) {
+		$encryptAll = $this->getEncryptAll(['getTimeStamp', 'coreReportsIncompleteCopies']);
+		$encryptAll->method('getTimeStamp')->willReturn(42);
+		$encryptAll->method('coreReportsIncompleteCopies')->willReturn(true);
+		$target = '/user1/files/bar.txt.encrypted.42.part';
+		$copyMethod = $this->view->expects($this->once())->method('copy')->with('/user1/files/bar.txt', $target);
+		$copy instanceof \Throwable ? $copyMethod->willThrowException($copy) : $copyMethod->willReturn($copy);
+		$this->view->expects($this->exactly($copy === true ? 1 : 0))->method('rename')->with($target, '/user1/files/bar.txt')->willReturn($rename);
+		$this->view->method('file_exists')->with($target)->willReturn(true);
+		$this->view->expects($this->once())->method('unlink')->with($target);
+
+		$this->expectException(\RuntimeException::class);
+		$this->expectExceptionMessage($expectedMessage);
+		$this->invokePrivate($encryptAll, 'encryptFile', ['/user1/files/bar.txt']);
+	}
+
+	public function dataFreeSpace() {
+		return [
+			'enough' => [2000000, false, true],
+			'just the size of the file' => [1000000, false, false],
+			'nothing' => [0, false, false],
+			'unknown' => [\OCP\Files\FileInfo::SPACE_UNKNOWN, false, true],
+			'unlimited' => [\OCP\Files\FileInfo::SPACE_UNLIMITED, false, true],
+			'the core notices it' => [1000000, true, true],
+		];
+	}
+
+	/**
+	 * @dataProvider dataFreeSpace
+	 */
+	public function testEncryptFileNeedsSpaceOnOlderCores(int $freeSpace, bool $coreReportsIncompleteCopies, bool $expected) {
+		$encryptAll = $this->getEncryptAll(['coreReportsIncompleteCopies']);
+		$encryptAll->method('coreReportsIncompleteCopies')->willReturn($coreReportsIncompleteCopies);
+		$this->view->method('free_space')->with('/user1/files')->willReturn($freeSpace);
+		$this->view->method('filesize')->with('/user1/files/bar.txt')->willReturn(1000000);
+		$this->view->expects($this->exactly($expected ? 1 : 0))->method('copy')->willReturn(true);
+		$this->view->expects($this->exactly($expected ? 1 : 0))->method('rename')->willReturn(true);
+
+		if (!$expected) {
+			$this->expectException(\RuntimeException::class);
+			$this->expectExceptionMessage('Not enough space');
+		}
+		$this->assertTrue($this->invokePrivate($encryptAll, 'encryptFile', ['/user1/files/bar.txt']));
+	}
+
+	/**
+	 * Eine Datei scheitert, alle anderen werden trotzdem verschlüsselt, und der Lauf meldet keinen Erfolg.
+	 */
+	public function testEncryptAllReportsFailedFiles() {
+		$this->util->method('isMasterKeyEnabled')->willReturn(true);
+		$storage = $this->createMock(\OCP\Files\Storage::class);
+		$this->view->method('getDirectoryContent')->willReturnCallback(static fn (string $path) => [
+			new \OC\Files\FileInfo("$path/1.txt", $storage, '1.txt', ['name' => '1.txt'], null),
+			new \OC\Files\FileInfo("$path/2.txt", $storage, '2.txt', ['name' => '2.txt'], null),
+		]);
+		$encryptAll = $this->getEncryptAll(['setupUserFS', 'encryptFile']);
+		$tried = [];
+		$encryptAll->method('encryptFile')->willReturnCallback(static function (string $path) use (&$tried) {
+			$tried[] = $path;
+			if ($path === '/user1/files/1.txt') {
+				throw new \RuntimeException('Not enough space');
+			}
+			return true;
+		});
+		$written = '';
+		$this->outputInterface->method('writeln')->willReturnCallback(static function ($text) use (&$written) {
+			$written .= $text . "\n";
+		});
+
+		try {
+			$encryptAll->encryptAll($this->inputInterface, $this->outputInterface);
+			$this->fail('The command must not report success');
+		} catch (\RuntimeException $e) {
+			$this->assertStringStartsWith('1 files are still not encrypted', $e->getMessage());
+		}
+
+		$this->assertSame(['/user1/files/1.txt', '/user1/files/2.txt', '/user2/files/1.txt', '/user2/files/2.txt'], $tried);
+		$this->assertStringContainsString('/user1/files/1.txt - Not enough space', $written);
 	}
 
 	public function testGenerateOneTimePassword() {

@@ -148,6 +148,54 @@ class EncryptionTest extends TestCase {
 		$this->instance->end('/foo/bar');
 	}
 
+	public function dataKeysOfAnExistingFile() {
+		return [
+			// Hauptschlüssel, Schlüssel vorhanden, am Ende noch da, wie oft geschrieben
+			'overwritten' => [true, 'fileKey', 'encryptedFileKey', 0],
+			'new file' => [true, '', '', 1],
+			'deleted during the upload' => [true, 'fileKey', '', 1],
+			'user keys' => [false, 'fileKey', 'encryptedFileKey', 1],
+		];
+	}
+
+	/**
+	 * Mit dem Hauptschlüssel bleiben die Schlüssel einer vorhandenen Datei unberührt. Jedes Schreiben könnte sie bei
+	 * voller Platte zerstören, und mit ihnen die Datei samt allen Fassungen.
+	 *
+	 * @dataProvider dataKeysOfAnExistingFile
+	 */
+	public function testEndKeepsTheKeysOfAnExistingFile(bool $useMasterKey, string $fileKey, string $storedKey, int $expectedWrites) {
+		$this->utilMock->method('isMasterKeyEnabled')->willReturn($useMasterKey);
+		$instance = new Encryption(
+			$this->cryptMock,
+			$this->keyManagerMock,
+			$this->utilMock,
+			$this->sessionMock,
+			$this->encryptAllMock,
+			$this->decryptAllMock,
+			$this->loggerMock,
+			$this->l10nMock
+		);
+		$this->keyManagerMock->method('getFileKey')->willReturn($fileKey);
+		$this->keyManagerMock->method('getEncryptedFileKey')->willReturn($storedKey);
+		$this->keyManagerMock->method('getMasterKeyId')->willReturn('master');
+		$this->keyManagerMock->method('getPublicMasterKey')->willReturn('publicMasterKey');
+		$this->keyManagerMock->method('getPublicKey')->willReturn('publicKey');
+		$this->keyManagerMock->method('addSystemKeys')->willReturnArgument(1);
+		$this->cryptMock->method('generateFileKey')->willReturn('newFileKey');
+		$this->cryptMock->method('getCipher')->willReturn('AES-256-CTR');
+		$this->cryptMock->method('multiKeyEncrypt')->willReturn(['data' => 'sealed', 'keys' => []]);
+		$this->cryptMock->expects($this->once())->method('symmetricEncryptFileContent')->willReturn('encrypted');
+		// die Fassungsnummer steigt in jedem Fall, sie gehört zur Signatur des neuen Inhalts
+		$this->keyManagerMock->expects($this->once())->method('setVersion');
+		$this->keyManagerMock->expects($this->exactly($expectedWrites))->method('setAllFileKeys');
+
+		$instance->begin('/user1/files/foo.txt', 'user1', 'w', [], ['users' => ['user1'], 'public' => false]);
+		self::invokePrivate($instance, 'writeCache', ['rest']);
+
+		$this->assertSame('encrypted', $instance->end('/user1/files/foo.txt', 1));
+	}
+
 	public function getPublicKeyCallback($uid) {
 		if ($uid === 'user2') {
 			throw new PublicKeyMissingException($uid);
@@ -494,7 +542,7 @@ class EncryptionTest extends TestCase {
 			->method('multiKeyEncrypt')
 			->with('fileKey', ['user1' => 'publicKey', 'pubShare' => 'pubShareKey'])
 			->willReturn(['data' => 'encryptedFileKey', 'keys' => []]);
-		$this->keyManagerMock->expects($this->once())->method('setAllFileKeys');
+		$this->keyManagerMock->expects($this->once())->method('replaceAllFileKeys')->with('path', ['data' => 'encryptedFileKey', 'keys' => []]);
 
 		$this->assertTrue($this->instance->update('path', null, ['users' => ['user1'], 'public' => true]));
 	}

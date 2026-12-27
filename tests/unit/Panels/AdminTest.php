@@ -78,6 +78,6 @@ class AdminTest extends \Test\TestCase {
 
 	public function testGetPanel() {
 		$templateHtml = $this->panel->getPanel()->fetchPage();
-		$this->assertStringContainsString('<form id="ocDefaultEncryptionModule" class="sub-section">', $templateHtml);
+		$this->assertStringContainsString('<div class="section" id="ocDefaultEncryptionModule">', $templateHtml);
 	}
 }

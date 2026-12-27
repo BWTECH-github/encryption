@@ -25,12 +25,19 @@ declare(strict_types=1);
 
 namespace OCA\Encryption\Command;
 
+use OC\Files\Cache\Storage;
+use OC\Files\Filesystem;
+use OC\Files\Storage\Wrapper\Encryption as EncryptionWrapper;
+use OC\Files\Storage\Wrapper\Wrapper;
 use OC\Files\View;
 use OCA\Encryption\Factory\EncDecAllFactory;
 use OCA\Encryption\Util;
 use OCP\App\IAppManager;
+use OCP\Files\Storage as IStorage;
 use OCP\IAppConfig;
+use OCP\IDBConnection;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Helper\ProgressBar;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -38,8 +45,14 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Question\ConfirmationQuestion;
 
 class RecreateMasterKey extends Command {
-	/** @var array files which couldn't be decrypted */
-	protected $failed;
+	/** So viele Dateien nennt der Befehl höchstens, wenn sie sich nicht entschlüsseln ließen */
+	private const MAX_REPORTED_FILES = 50;
+
+	/** So groß ist ein Block einer verschlüsselten Datei */
+	private const BLOCK_SIZE = 8192;
+
+	/** @var array<int, IStorage|null> Speicher ohne Entschlüsselung, nach ihrer Nummer im Dateicache */
+	private array $rawStorages = [];
 
 	public function __construct(
 		protected readonly View $rootView,
@@ -47,7 +60,8 @@ class RecreateMasterKey extends Command {
 		protected readonly \OC\Encryption\Util $encUtil,
 		protected readonly IAppManager $appManager,
 		protected readonly IAppConfig $appConfig,
-		private readonly EncDecAllFactory $encDecAllFactory
+		private readonly EncDecAllFactory $encDecAllFactory,
+		private readonly IDBConnection $connection
 	) {
 		parent::__construct();
 	}
@@ -95,19 +109,24 @@ class RecreateMasterKey extends Command {
 
 				$progress->finish();
 
-				if (empty($this->failed)) {
-					$this->appManager->disableApp('encryption');
-
-					//Delete the files_encryption dir
-					$filesEncryptionDir = $this->encUtil->getKeyStorageRoot();
-					if ($filesEncryptionDir === '') {
-						$this->rootView->deleteAll('files_encryption');
-					} else {
-						$this->rootView->deleteAll($filesEncryptionDir . '/files_encryption');
-					}
-
-					$this->util->removeEncryptionAppSettings();
+				// Was jetzt noch verschlüsselt ist, ließe sich ohne den alten Hauptschlüssel nie wieder öffnen
+				$encryptedFiles = $this->getEncryptedFiles();
+				if ($encryptedFiles !== []) {
+					$this->reportEncryptedFiles($encryptedFiles, $output);
+					return 1;
 				}
+
+				$this->appManager->disableApp('encryption');
+
+				//Delete the files_encryption dir
+				$filesEncryptionDir = $this->encUtil->getKeyStorageRoot();
+				if ($filesEncryptionDir === '') {
+					$this->rootView->deleteAll('files_encryption');
+				} else {
+					$this->rootView->deleteAll($filesEncryptionDir . '/files_encryption');
+				}
+
+				$this->util->removeEncryptionAppSettings();
 				$output->writeln("\nDecryption completed\n");
 
 				//Reencrypt again
@@ -147,5 +166,112 @@ class RecreateMasterKey extends Command {
 			$output->writeln("Master key is not enabled.\n");
 			return 3;
 		}
+	}
+
+	/**
+	 * @return string[] Speicher und Pfad jeder Datei, die noch verschlüsselt ist
+	 */
+	private function getEncryptedFiles(): array {
+		$query = $this->connection->getQueryBuilder();
+		$result = $query->select('st.id', 'fc.path', 'fc.storage')
+			->from('filecache', 'fc')
+			->innerJoin('fc', 'storages', 'st', $query->expr()->eq('fc.storage', 'st.numeric_id'))
+			->where($query->expr()->gte('fc.encrypted', $query->expr()->literal('1')))
+			->execute();
+		$files = [];
+		while ($row = $result->fetch()) {
+			if (!$this->isKeyFile((string)$row['id'], (string)$row['path']) && $this->isContentEncrypted((int)$row['storage'], (string)$row['path'])) {
+				$files[] = $row['id'] . ': ' . $row['path'];
+			}
+		}
+		$result->free();
+		return $files;
+	}
+
+	/**
+	 * Kerne vor 11.1.5 vermerken auch offene Dateien als verschlüsselt, vor allem frühere Versionen aus der Zeit vor dem
+	 * Einschalten. Entschlüsseln lassen die sich nie, einen Schlüssel brauchen sie aber auch nicht. Was sich nicht
+	 * lesen lässt, zählt als verschlüsselt.
+	 */
+	private function isContentEncrypted(int $storageId, string $path): bool {
+		try {
+			if (!\array_key_exists($storageId, $this->rawStorages)) {
+				$this->rawStorages[$storageId] = $this->getRawStorage($storageId);
+			}
+			$storage = $this->rawStorages[$storageId];
+			if ($storage === null || !$storage->is_file($path)) {
+				return true;
+			}
+			$handle = $storage->fopen($path, 'r');
+			if (!\is_resource($handle)) {
+				return true;
+			}
+			$block = (string)\stream_get_contents($handle, self::BLOCK_SIZE);
+			\fclose($handle);
+			if (\strlen($block) !== \min(self::BLOCK_SIZE, (int)$storage->filesize($path))) {
+				return true;
+			}
+			// Dateien von ownCloud 7 und älter haben keinen Kopf, dafür endet jeder Block mit dieser Kennung
+			return \str_starts_with($block, 'HBEGIN') || \substr($block, -24, 6) === '00iv00';
+		} catch (\Throwable $e) {
+			return true;
+		}
+	}
+
+	/**
+	 * Speicher unterhalb der Verschlüsselung, damit der Inhalt so ankommt, wie er abgelegt ist.
+	 */
+	private function getRawStorage(int $storageId): ?IStorage {
+		foreach (\OC::$server->getMountProviderCollection()->getMountCache()->getMountsForStorageId($storageId) as $mountInfo) {
+			Filesystem::initMountPoints($mountInfo->getUser()->getUID());
+			$storage = \OC::$server->getMountManager()->find($mountInfo->getMountPoint())?->getStorage();
+			if ($storage === null
+				|| $storage->instanceOfStorage('\OCA\Files_Sharing\ISharedStorage')
+				|| (int)$storage->getCache()->getNumericStorageId() !== $storageId) {
+				continue;
+			}
+			while ($storage instanceof Wrapper) {
+				$isEncryption = $storage instanceof EncryptionWrapper;
+				$storage = $storage->getWrapperStorage();
+				if ($isEncryption) {
+					break;
+				}
+			}
+			return $storage;
+		}
+		return null;
+	}
+
+	/**
+	 * Schlüsseldateien sind selbst nie verschlüsselt, tragen aus alten Versionen aber manchmal das Kennzeichen. Ein
+	 * Ordner namens files_encryption unter files/ oder auf einem externen Speicher gehört dagegen dem Nutzer.
+	 */
+	private function isKeyFile(string $storageId, string $path): bool {
+		if (\str_starts_with($storageId, 'home::') || \str_starts_with($storageId, 'object::user:')) {
+			return \str_starts_with($path, 'files_encryption/');
+		}
+		$dataDirectory = \rtrim((string)\OC::$server->getConfig()->getSystemValue('datadirectory', \OC::$SERVERROOT . '/data'), '/');
+		$isRoot = $storageId === Storage::adjustStorageId('local::' . $dataDirectory . '/') || \str_starts_with($storageId, 'object::store:');
+		return $isRoot && \preg_match('#^([^/]+/)?files_encryption/#', $path) === 1;
+	}
+
+	/**
+	 * @param string[] $files
+	 */
+	private function reportEncryptedFiles(array $files, OutputInterface $output): void {
+		$output->writeln('');
+		$output->writeln('<error>The master key has not been replaced, because these files are still encrypted with it:</error>');
+		foreach (\array_slice($files, 0, self::MAX_REPORTED_FILES) as $file) {
+			$output->writeln('    ' . OutputFormatter::escape($file));
+		}
+		if (\count($files) > self::MAX_REPORTED_FILES) {
+			$output->writeln('    ... and ' . (\count($files) - self::MAX_REPORTED_FILES) . ' more');
+		}
+		$output->writeln('');
+		$output->writeln('The existing master key is still in place, nothing has been deleted. Solve the problems listed above and run the command again.');
+		$output->writeln('Nobody should work on the server meanwhile, switch on the single user mode if necessary.');
+		$output->writeln(OutputFormatter::escape('"occ encryption:fix-encrypted-version <user>" repairs many damaged files. Versions and deleted files that nobody needs any more '
+			. 'can be removed with "occ versions:cleanup <user>" and "occ trashbin:cleanup <user>".'));
+		$output->writeln('To keep the existing master key instead, run "occ encryption:encrypt-all".');
 	}
 }

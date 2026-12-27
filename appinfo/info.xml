@@ -18,11 +18,10 @@ login password.
 
 **Before you switch it on**
 
-Switching encryption on is a one-way decision in practice. `occ
-encryption:decrypt-all` reports success but does not touch file versions or the
-trash bin, and `occ encryption:disable` refuses while any encrypted file
-remains. Going back therefore means discarding every file version and emptying
-every trash bin first. Decide before you enable it, not after.
+Going back is possible but takes time: `occ encryption:decrypt-all` rewrites
+every file including versions and trash bins, nobody can work meanwhile, and
+`occ encryption:disable` refuses while any encrypted file remains. Decide before
+you enable it, not after.
 
 Existing files are not encrypted automatically - run `occ
 encryption:encrypt-all` for that. Keep a backup of the key storage
@@ -48,11 +47,10 @@ oder Schluessel je Konto, abgeleitet aus dem Anmeldepasswort.
 
 **Vor dem Einschalten lesen**
 
-Das Einschalten ist praktisch endgueltig. `occ encryption:decrypt-all` meldet
-Erfolg, laesst Dateiversionen und Papierkorb aber verschluesselt liegen, und
-`occ encryption:disable` verweigert, solange noch eine verschluesselte Datei da
-ist. Der Rueckweg bedeutet deshalb: alle Dateiversionen loeschen und alle
-Papierkoerbe leeren. Entscheiden Sie das vorher, nicht hinterher.
+Der Rückweg ist möglich, dauert aber: `occ encryption:decrypt-all` schreibt jede
+Datei samt Versionen und Papierkorb neu, währenddessen kann niemand arbeiten,
+und `occ encryption:disable` verweigert, solange noch eine verschlüsselte Datei
+da ist. Entscheiden Sie das vorher, nicht hinterher.
 
 Bestandsdateien werden nicht von allein verschluesselt - dafuer gibt es `occ
 encryption:encrypt-all`. Sichern Sie die Schluesselablage
@@ -69,7 +67,7 @@ PHP 8.4 fork maintained by BW-Tech GmbH for owncloud.online.
 		<admin>admin-encryption</admin>
 	</documentation>
 	<rememberlogin>false</rememberlogin>
-	<version>3.0.4</version>
+	<version>3.0.5</version>
 	<category>security</category>
 	<website>https://owncloud.online</website>
 	<bugs>https://github.com/BWTECH-github/encryption/issues</bugs>

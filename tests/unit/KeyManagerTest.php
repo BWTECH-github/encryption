@@ -28,7 +28,10 @@
 namespace OCA\Encryption\Tests;
 
 use OCA\Encryption\KeyManager;
+use OCA\Encryption\KeyPairGuard;
 use OCA\Encryption\Session;
+use OCP\IConfig;
+use OCP\Lock\LockedException;
 use Test\TestCase;
 
 class KeyManagerTest extends TestCase {
@@ -65,6 +68,9 @@ class KeyManagerTest extends TestCase {
 	/** @var \OCP\IConfig|\PHPUnit\Framework\MockObject\MockObject */
 	private $configMock;
 
+	/** @var KeyPairGuard | \PHPUnit\Framework\MockObject\MockObject */
+	private $keyPairGuardMock;
+
 	public function setUp(): void {
 		parent::setUp();
 		$this->userId = 'user1';
@@ -86,6 +92,8 @@ class KeyManagerTest extends TestCase {
 			->disableOriginalConstructor()
 			->getMock();
 
+		$this->keyPairGuardMock = $this->createMock(KeyPairGuard::class);
+
 		$this->instance = new KeyManager(
 			$this->keyStorageMock,
 			$this->cryptMock,
@@ -93,7 +101,8 @@ class KeyManagerTest extends TestCase {
 			$this->userMock,
 			$this->sessionMock,
 			$this->logMock,
-			$this->utilMock
+			$this->utilMock,
+			$this->keyPairGuardMock
 		);
 	}
 
@@ -277,7 +286,8 @@ class KeyManagerTest extends TestCase {
 					$this->userMock,
 					$this->sessionMock,
 					$this->logMock,
-					$this->utilMock
+					$this->utilMock,
+					$this->keyPairGuardMock
 				]
 			)->setMethods(['getMasterKeyId', 'getMasterKeyPassword', 'getSystemPrivateKey', 'getPrivateKey'])
 			->getMock();
@@ -429,6 +439,7 @@ class KeyManagerTest extends TestCase {
 		} else {
 			$this->keyStorageMock->expects($this->never())
 				->method('getSystemUserKey');
+			$this->sessionMock->method('isPrivateKeySet')->willReturn(true);
 			$this->sessionMock->expects($this->once())->method('getPrivateKey')->willReturn($privateKey ?: '');
 		}
 
@@ -480,7 +491,6 @@ class KeyManagerTest extends TestCase {
 	 * @param array $expectedKeys
 	 */
 	public function testAddSystemKeys($accessList, $publicKeys, $uid, $expectedKeys) {
-		$publicShareKeyId = 'publicShareKey';
 		$recoveryKeyId = 'recoveryKey';
 
 		$this->keyStorageMock->expects($this->any())
@@ -498,8 +508,7 @@ class KeyManagerTest extends TestCase {
 				return false;
 			});
 
-		// set key IDs
-		self::invokePrivate($this->instance, 'publicShareKeyId', [$publicShareKeyId]);
+		// set key ID, the one for public links comes from the app values
 		self::invokePrivate($this->instance, 'recoveryKeyId', [$recoveryKeyId]);
 
 		$result = $this->instance->addSystemKeys($accessList, $publicKeys, $uid);
@@ -518,9 +527,9 @@ class KeyManagerTest extends TestCase {
 	 */
 	public function dataTestAddSystemKeys() {
 		return [
-			[['public' => true],[], 'user1', ['publicShareKey', 'recoveryKey']],
+			[['public' => true],[], 'user1', ['systemKeyId', 'recoveryKey']],
 			[['public' => false], [], 'user1', ['recoveryKey']],
-			[['public' => true],[], 'user2', ['publicShareKey']],
+			[['public' => true],[], 'user2', ['systemKeyId']],
 			[['public' => false], [], 'user2', []],
 		];
 	}
@@ -536,12 +545,32 @@ class KeyManagerTest extends TestCase {
 				return $keyId;
 			});
 		$this->utilMock->expects($this->never())->method('isRecoveryEnabledForUser');
-		self::invokePrivate($this->instance, 'publicShareKeyId', ['publicShareKey']);
 		self::invokePrivate($this->instance, 'recoveryKeyId', ['recoveryKey']);
 
 		$result = $this->instance->addSystemKeys(['public' => true], [], null);
 
-		$this->assertSame(['publicShareKey' => 'publicShareKey.publicKey'], $result);
+		$this->assertSame(['systemKeyId' => 'systemKeyId.publicKey'], $result);
+	}
+
+	/**
+	 * Beim Neuanlegen des Hauptschlüssels bekommt auch der Schlüssel für öffentliche Links eine neue Kennung, während
+	 * das Verschlüsselungsmodul desselben Prozesses schon länger besteht
+	 */
+	public function testKeyIdsAreReadAgain(): void {
+		$values = new \ArrayObject(['publicShareKeyId' => 'pubShare_old', 'masterKeyId' => 'master_old']);
+		$config = $this->createMock(IConfig::class);
+		$config->method('getAppValue')->willReturnCallback(static function ($app, $key) use ($values) {
+			return $values[$key] ?? '';
+		});
+		$this->keyStorageMock->method('getSystemUserKey')->willReturnArgument(0);
+		$instance = new KeyManager($this->keyStorageMock, $this->cryptMock, $config, $this->userMock, $this->sessionMock, $this->logMock, $this->utilMock, $this->keyPairGuardMock);
+		$this->assertSame('pubShare_old.publicKey', $instance->getPublicShareKey());
+
+		$values['publicShareKeyId'] = 'pubShare_new';
+		$values['masterKeyId'] = 'master_new';
+
+		$this->assertSame('master_new.publicKey', $instance->getPublicMasterKey());
+		$this->assertSame(['pubShare_new' => 'pubShare_new.publicKey'], $instance->addSystemKeys(['public' => true], [], null));
 	}
 
 	public function dataLoginWithoutPassword() {
@@ -561,7 +590,8 @@ class KeyManagerTest extends TestCase {
 					$this->userMock,
 					$this->sessionMock,
 					$this->logMock,
-					$this->utilMock
+					$this->utilMock,
+					$this->keyPairGuardMock
 				]
 			)->onlyMethods(['getMasterKeyId', 'getMasterKeyPassword', 'getSystemPrivateKey', 'getPrivateKey'])
 			->getMock();
@@ -679,6 +709,42 @@ class KeyManagerTest extends TestCase {
 	}
 
 	/**
+	 * Wer beim Einschalten der Verschlüsselung schon angemeldet war, hat keinen Schlüssel in der Sitzung. Bisher konnte
+	 * er seine neuen Dateien nicht lesen, und beim zweiten Speichern im Editor ging die Datei verloren.
+	 */
+	public function testGetFileKeyWithMasterKeyInAnOldSession() {
+		$this->invokePrivate($this->instance, 'masterKeyId', ['masterKeyId']);
+		$this->utilMock->method('isMasterKeyEnabled')->willReturn(true);
+		$this->configMock->method('getSystemValue')->with('secret')->willReturn('secret');
+		$this->keyStorageMock->method('getFileKey')->willReturnCallback(static fn ($path, $keyId) => "$path $keyId");
+		$this->sessionMock->method('isPrivateKeySet')->willReturn(false);
+		$this->sessionMock->expects($this->never())->method('getPrivateKey');
+		$this->keyStorageMock->method('getSystemUserKey')->with('masterKeyId.privateKey')->willReturn('encryptedMasterKey');
+		// nur einmal öffnen, auch wenn die Anfrage viele Dateien liest
+		$this->cryptMock->expects($this->once())->method('decryptPrivateKey')
+			->with('encryptedMasterKey', 'secret', 'masterKeyId')
+			->willReturn('masterKey');
+		$this->cryptMock->method('multiKeyDecrypt')->willReturnCallback(static fn (...$keys) => \implode('|', $keys));
+
+		foreach (['/user1/files/1.txt', '/user1/files/2.txt'] as $path) {
+			$this->assertSame("$path fileKey|$path masterKeyId.shareKey|masterKey", $this->instance->getFileKey($path, 'user1'));
+		}
+	}
+
+	/**
+	 * Mit Benutzerschlüsseln geht es nicht ohne Anmeldung, dort muss der Fehler bleiben.
+	 */
+	public function testGetFileKeyWithUserKeysInAnOldSession() {
+		$this->utilMock->method('isMasterKeyEnabled')->willReturn(false);
+		$this->keyStorageMock->method('getFileKey')->willReturn('key');
+		$this->sessionMock->method('isPrivateKeySet')->willReturn(false);
+		$this->sessionMock->method('getPrivateKey')->willThrowException(new \OCA\Encryption\Exceptions\PrivateKeyMissingException('user1'));
+
+		$this->expectException(\OCA\Encryption\Exceptions\PrivateKeyMissingException::class);
+		$this->instance->getFileKey('/user1/files/1.txt', 'user1');
+	}
+
+	/**
 	 * Öffentlicher Link mit Nutzerschlüsseln: Der Dateischlüssel kommt über den
 	 * Schlüssel für öffentliche Links (pubShare_…), wie upstream.
 	 */
@@ -718,7 +784,8 @@ class KeyManagerTest extends TestCase {
 					$this->userMock,
 					$this->sessionMock,
 					$this->logMock,
-					$this->utilMock
+					$this->utilMock,
+					$this->keyPairGuardMock
 				]
 			)->setMethods()->getMock();
 		$this->assertSame('systemKeyId', $instance->getMasterKeyId());
@@ -738,7 +805,8 @@ class KeyManagerTest extends TestCase {
 					$this->userMock,
 					$this->sessionMock,
 					$this->logMock,
-					$this->utilMock
+					$this->utilMock,
+					$this->keyPairGuardMock
 				]
 			)->setMethods()->getMock();
 		$this->keyStorageMock->expects($this->once())->method('getSystemUserKey')
@@ -773,66 +841,240 @@ class KeyManagerTest extends TestCase {
 	}
 
 	/**
-	 * @dataProvider dataTestValidateMasterKey
+	 * Ein Speicher für Schlüssel, der sich die Reihenfolge merkt, und ein Hauptschlüssel-Betrieb darum herum
 	 *
-	 * @param $masterKey
+	 * @param string[] $failing Schlüssel, die sich nicht speichern lassen
 	 */
-	public function testValidateMasterKey($masterKey) {
-		$localConfigMock = $this->createMock('OCP\IConfig');
-		$returnVal = ($masterKey) ? 'masterKeyId' : $this->systemKeyId;
-		$localConfigMock->expects($this->any())
-			->method('getAppValue')
-			->willReturn($returnVal);
-
-		/** @var \OCA\Encryption\KeyManager | \PHPUnit\Framework\MockObject\MockObject $instance */
-		$instance = $this->getMockBuilder('OCA\Encryption\KeyManager')
-			->setConstructorArgs(
-				[
-					$this->keyStorageMock,
-					$this->cryptMock,
-					$localConfigMock,
-					$this->userMock,
-					$this->sessionMock,
-					$this->logMock,
-					$this->utilMock
-				]
-			)->setMethods(['getPublicMasterKey', 'setSystemPrivateKey', 'getMasterKeyPassword'])
-			->getMock();
-
-		// validateMasterKey() tut nur im Master-Key-Betrieb etwas
-		$this->utilMock->expects($this->any())->method('isMasterKeyEnabled')->willReturn(true);
-
-		$instance->expects($this->once())->method('getPublicMasterKey')
-			->willReturn($masterKey);
-
-		$instance->expects($this->any())->method('getMasterKeyPassword')->willReturn('masterKeyPassword');
-		$this->cryptMock->expects($this->any())->method('generateHeader')->willReturn('header');
-
-		if (empty($masterKey)) {
-			$this->cryptMock->expects($this->once())->method('createKeyPair')
-				->willReturn(['publicKey' => 'public', 'privateKey' => 'private']);
-			$this->keyStorageMock->expects($this->once())->method('setSystemUserKey')
-				->with('systemKeyId.publicKey', 'public', \OCA\Encryption\Crypto\Encryption::ID);
-			$this->cryptMock->expects($this->once())->method('encryptPrivateKey')
-				->with('private', 'masterKeyPassword', 'systemKeyId')
-				->willReturn('EncryptedKey');
-			$instance->expects($this->once())->method('setSystemPrivateKey')
-				->with('systemKeyId', 'headerEncryptedKey');
-		} else {
-			$this->cryptMock->expects($this->never())->method('createKeyPair');
-			$this->keyStorageMock->expects($this->never())->method('setSystemUserKey');
-			$this->cryptMock->expects($this->never())->method('encryptPrivateKey');
-			$instance->expects($this->never())->method('setSystemPrivateKey');
-		}
-
-		$instance->validateMasterKey();
+	private function prepareMasterKeyStorage(array &$stored, array $failing = []): void {
+		$this->utilMock->method('isMasterKeyEnabled')->willReturn(true);
+		$this->configMock->method('getSystemValue')->with('secret')->willReturn('masterKeyPassword');
+		$this->cryptMock->method('generateHeader')->willReturn('header');
+		$this->cryptMock->method('createKeyPair')->willReturn(['publicKey' => 'public', 'privateKey' => 'private']);
+		$this->cryptMock->method('encryptPrivateKey')->with('private', 'masterKeyPassword', 'masterKeyId')->willReturn('EncryptedKey');
+		$this->keyStorageMock->method('getSystemUserKey')->willReturnCallback(function ($id) use (&$stored) {
+			return $stored[$id] ?? '';
+		});
+		$this->keyStorageMock->method('setSystemUserKey')->willReturnCallback(function ($id, $key) use (&$stored, $failing) {
+			if (\in_array($id, $failing, true)) {
+				return false;
+			}
+			$stored[$id] = $key;
+			return true;
+		});
 	}
 
-	public function dataTestValidateMasterKey() {
+	private function allowOneRequestAtATime(): void {
+		$this->keyPairGuardMock->expects($this->once())->method('runExclusively')->with('masterKeyId')
+			->willReturnCallback(static fn (string $name, callable $action) => $action());
+	}
+
+	public function testValidateMasterKeyKeepsTheExistingOne() {
+		$stored = ['masterKeyId.publicKey' => 'existing'];
+		$this->prepareMasterKeyStorage($stored);
+		$this->keyPairGuardMock->expects($this->once())->method('markAsCreated')->with('masterKeyId');
+		$this->keyPairGuardMock->expects($this->never())->method('runExclusively');
+		$this->cryptMock->expects($this->never())->method('createKeyPair');
+
+		$this->instance->validateMasterKey();
+
+		$this->assertSame(['masterKeyId.publicKey' => 'existing'], $stored);
+	}
+
+	public function testValidateMasterKeyCreatesTheMissingOne() {
+		$stored = [];
+		$this->prepareMasterKeyStorage($stored);
+		$this->allowOneRequestAtATime();
+		$this->keyPairGuardMock->expects($this->once())->method('markAsCreated')->with('masterKeyId');
+		$this->logMock->expects($this->never())->method('error');
+
+		$this->instance->validateMasterKey();
+
+		// in dieser Reihenfolge: Der öffentliche Schlüssel meldet das fertige Paar
+		$this->assertSame(['masterKeyId.privateKey' => 'headerEncryptedKey', 'masterKeyId.publicKey' => 'public'], $stored);
+	}
+
+	/**
+	 * Eine andere Anfrage hat das Paar angelegt, während diese auf die Sperre wartete.
+	 */
+	public function testValidateMasterKeyKeepsTheOneOfAnotherRequest() {
+		$stored = [];
+		$this->prepareMasterKeyStorage($stored);
+		$this->keyPairGuardMock->expects($this->once())->method('runExclusively')
+			->willReturnCallback(static function (string $name, callable $action) use (&$stored) {
+				$stored = ['masterKeyId.privateKey' => 'other', 'masterKeyId.publicKey' => 'other'];
+				return $action();
+			});
+		$this->cryptMock->expects($this->never())->method('createKeyPair');
+
+		$this->instance->validateMasterKey();
+
+		$this->assertSame(['masterKeyId.privateKey' => 'other', 'masterKeyId.publicKey' => 'other'], $stored);
+	}
+
+	/**
+	 * Der Speicher ist kurz weg, oder die Schlüssel fehlen nach einem Umzug: Ein neues Paar unter demselben Namen
+	 * überschriebe das einzige, das die vorhandenen Dateien öffnet.
+	 */
+	public function testValidateMasterKeyNeverReplacesALostOne() {
+		$stored = [];
+		$this->prepareMasterKeyStorage($stored);
+		$this->keyPairGuardMock->method('isMarkedAsCreated')->with('masterKeyId')->willReturn(true);
+		$this->keyPairGuardMock->expects($this->never())->method('runExclusively');
+		$this->logMock->expects($this->once())->method('error');
+
+		$this->instance->validateMasterKey();
+
+		$this->assertSame([], $stored);
+	}
+
+	/**
+	 * Ein anderer Webserver hat das Paar gerade angelegt, dieser sieht die Dateien noch nicht.
+	 */
+	public function testValidateMasterKeyOfAnotherServer() {
+		$stored = [];
+		$this->prepareMasterKeyStorage($stored);
+		$this->allowOneRequestAtATime();
+		$this->keyPairGuardMock->method('isMarkedAsCreated')->willReturn(false);
+		$this->keyPairGuardMock->method('wasCreatedMeanwhile')->with('masterKeyId')->willReturn(true);
+		$this->logMock->expects($this->once())->method('error');
+
+		$this->instance->validateMasterKey();
+
+		$this->assertSame([], $stored);
+	}
+
+	public function dataFailingKeys() {
 		return [
-			['masterKey'],
-			['']
+			'private' => ['masterKeyId.privateKey', []],
+			'public' => ['masterKeyId.publicKey', ['masterKeyId.privateKey' => 'headerEncryptedKey']],
 		];
+	}
+
+	/**
+	 * Volle Platte: Mit einem öffentlichen Schlüssel ohne den privaten wäre alles verloren, was ab jetzt kommt.
+	 *
+	 * @dataProvider dataFailingKeys
+	 */
+	public function testValidateMasterKeyWithoutSpace(string $failing, array $expected) {
+		$stored = [];
+		$this->prepareMasterKeyStorage($stored, [$failing]);
+		$this->allowOneRequestAtATime();
+		$this->keyPairGuardMock->expects($this->never())->method('markAsCreated');
+		$this->logMock->expects($this->once())->method('error');
+
+		$this->instance->validateMasterKey();
+
+		$this->assertSame($expected, $stored);
+	}
+
+	public function testValidateMasterKeyWhileAnotherRequestHangs() {
+		$stored = [];
+		$this->prepareMasterKeyStorage($stored);
+		$this->keyPairGuardMock->method('runExclusively')->willThrowException(new LockedException('masterKeyId'));
+		$this->logMock->expects($this->once())->method('warning');
+
+		$this->instance->validateMasterKey();
+
+		$this->assertSame([], $stored);
+	}
+
+	public function dataStoreKeyPair() {
+		return [
+			'both' => [[], true, ['privateKey', 'publicKey'], 0],
+			'private fails' => [['privateKey'], false, ['privateKey'], 0],
+			'public fails' => [['publicKey'], false, ['privateKey', 'publicKey'], 1],
+		];
+	}
+
+	/**
+	 * Entweder das ganze Paar oder keins, sonst käme das Konto nicht mehr an seine Dateien.
+	 *
+	 * @dataProvider dataStoreKeyPair
+	 */
+	public function testStoreKeyPairIsCompleteOrMissing(array $failing, bool $expected, array $expectedOrder, int $deleted) {
+		$order = [];
+		$this->cryptMock->method('generateHeader')->willReturn('header');
+		$this->cryptMock->method('encryptPrivateKey')->willReturn('EncryptedKey');
+		$this->keyStorageMock->method('setUserKey')->willReturnCallback(function ($uid, $keyId) use (&$order, $failing) {
+			$order[] = $keyId;
+			return !\in_array($keyId, $failing, true);
+		});
+		$this->keyStorageMock->expects($this->exactly($deleted))->method('deleteUserKey')
+			->with($this->userId, 'privateKey')->willReturn(true);
+
+		$this->assertSame($expected, $this->instance->storeKeyPair($this->userId, 'password', ['publicKey' => 'pub', 'privateKey' => 'priv']));
+
+		$this->assertSame($expectedOrder, $order);
+	}
+
+	/**
+	 * Schlüsselspeicher im Arbeitsspeicher, der nach $space Schlüsseln voll ist
+	 */
+	private function prepareFileKeyStorage(array &$files, int $space): void {
+		$this->keyStorageMock->method('setFileKey')->willReturnCallback(function ($path, $keyId, $key) use (&$files, &$space) {
+			if ($space-- <= 0) {
+				return false;
+			}
+			$files[$path][$keyId] = $key;
+			return true;
+		});
+		$this->keyStorageMock->method('getFileKey')->willReturnCallback(function ($path, $keyId) use (&$files) {
+			return $files[$path][$keyId] ?? '';
+		});
+		$this->keyStorageMock->method('renameKeys')->willReturnCallback(function ($source, $target) use (&$files) {
+			$this->assertSame(\dirname($source), \dirname($target));
+			$this->assertLessThan(256, \strlen(\substr($target, \strrpos($target, '/') + 1)));
+			$files[$target] = $files[$source];
+			unset($files[$source]);
+			return true;
+		});
+		$this->keyStorageMock->method('deleteAllFileKeys')->willReturnCallback(function ($path) use (&$files) {
+			unset($files[$path]);
+			return true;
+		});
+	}
+
+	public function dataFileNames() {
+		return [
+			['/user1/files/foo.txt'],
+			['/user1/files/' . \str_repeat('ü', 125) . '.txt'],
+		];
+	}
+
+	/**
+	 * @dataProvider dataFileNames
+	 */
+	public function testReplaceAllFileKeys(string $path) {
+		$files = [$path => ['fileKey' => 'old', 'user1.shareKey' => 'old1', 'user2.shareKey' => 'old2']];
+		$this->prepareFileKeyStorage($files, 2);
+
+		$this->instance->replaceAllFileKeys($path, ['data' => 'new', 'keys' => ['user1' => 'new1']]);
+
+		$this->assertSame([$path => ['fileKey' => 'new', 'user1.shareKey' => 'new1']], $files);
+	}
+
+	/**
+	 * Vorher waren die alten Schlüssel schon gelöscht, wenn die neuen nicht mehr auf die Platte passten.
+	 *
+	 * @dataProvider dataSpaceForFileKeys
+	 */
+	public function testReplaceAllFileKeysWithoutSpace(int $space) {
+		$path = '/user1/files/foo.txt';
+		$before = $files = [$path => ['fileKey' => 'old', 'user1.shareKey' => 'old1', '123.shareKey' => 'old2']];
+		$this->prepareFileKeyStorage($files, $space);
+
+		try {
+			$this->instance->replaceAllFileKeys($path, ['data' => 'new', 'keys' => ['user1' => 'new1', 123 => 'new2']]);
+			$this->fail('The keys were not stored');
+		} catch (\RuntimeException $e) {
+			$this->assertStringContainsString('Could not store the encryption keys', $e->getMessage());
+		}
+
+		$this->assertSame($before, $files);
+	}
+
+	public function dataSpaceForFileKeys() {
+		return [[0], [1], [2]];
 	}
 
 	public function testGetVersionWithoutFileInfo() {

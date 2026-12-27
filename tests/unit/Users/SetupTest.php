@@ -26,6 +26,8 @@
 
 namespace OCA\Encryption\Tests\Users;
 
+use OCA\Encryption\Exceptions\PublicKeyMissingException;
+use OCA\Encryption\KeyPairGuard;
 use OCA\Encryption\Users\Setup;
 use Test\TestCase;
 
@@ -46,6 +48,10 @@ class SetupTest extends TestCase {
 	 * @var \OCP\ILogger|\PHPUnit\Framework\MockObject\MockObject
 	 */
 	private $logMock;
+	/**
+	 * @var KeyPairGuard|\PHPUnit\Framework\MockObject\MockObject
+	 */
+	private $keyPairGuardMock;
 
 	protected function setUp(): void {
 		parent::setUp();
@@ -62,13 +68,19 @@ class SetupTest extends TestCase {
 			->disableOriginalConstructor()
 			->getMock();
 
+		$this->keyPairGuardMock = $this->createMock(KeyPairGuard::class);
+		$this->keyPairGuardMock->method('runExclusively')->willReturnCallback(
+			static fn (string $name, callable $action) => $action()
+		);
+
 		/** @var \OCP\ILogger $logMock */
 		/** @var \OCP\IUserSession $userSessionMock */
 		$this->instance = new Setup(
 			$logMock,
 			$userSessionMock,
 			$this->cryptMock,
-			$this->keyManagerMock
+			$this->keyManagerMock,
+			$this->keyPairGuardMock
 		);
 	}
 
@@ -86,7 +98,8 @@ class SetupTest extends TestCase {
 	 * @param bool $expected
 	 */
 	public function testSetupUser($hasKeys, $expected) {
-		$this->keyManagerMock->expects($this->once())->method('userHasKeys')
+		// fehlt das Paar, wird unter der Sperre noch einmal nachgesehen
+		$this->keyManagerMock->expects($this->exactly($hasKeys ? 1 : 2))->method('userHasKeys')
 			->with('uid')->willReturn($hasKeys);
 
 		if ($hasKeys) {
@@ -109,6 +122,53 @@ class SetupTest extends TestCase {
 			[true, true],
 			[false, true]
 		];
+	}
+
+	/**
+	 * Mehrere Anfragen gleichzeitig bei der ersten Anmeldung: Die andere war schneller.
+	 */
+	public function testSetupUserKeepsTheKeyPairOfAnotherRequest() {
+		$this->keyManagerMock->expects($this->exactly(2))->method('userHasKeys')
+			->willReturnOnConsecutiveCalls(false, true);
+		$this->keyPairGuardMock->expects($this->once())->method('runExclusively')->with('user/uid');
+		$this->cryptMock->expects($this->never())->method('createKeyPair');
+		$this->keyManagerMock->expects($this->never())->method('storeKeyPair');
+
+		$this->assertTrue($this->instance->setupUser('uid', 'password'));
+	}
+
+	/**
+	 * Die andere Anfrage hat erst einen der beiden Schlüssel geschrieben.
+	 */
+	public function testSetupUserWaitsForTheSecondKey() {
+		$calls = 0;
+		$this->keyManagerMock->expects($this->exactly(2))->method('userHasKeys')
+			->willReturnCallback(function () use (&$calls) {
+				if (++$calls === 1) {
+					throw new PublicKeyMissingException('uid');
+				}
+				return true;
+			});
+		$this->keyManagerMock->expects($this->never())->method('storeKeyPair');
+
+		$this->assertTrue($this->instance->setupUser('uid', 'password'));
+	}
+
+	/**
+	 * Fehlt der zweite Schlüssel auf Dauer, bleibt es ein Fehler.
+	 *
+	 * @dataProvider dataAnyPassword
+	 */
+	public function testSetupUserWithHalfAKeyPair($password) {
+		$this->keyManagerMock->method('userHasKeys')->willThrowException(new PublicKeyMissingException('uid'));
+		$this->keyManagerMock->expects($this->never())->method('storeKeyPair');
+
+		$this->expectException(PublicKeyMissingException::class);
+		$this->instance->setupUser('uid', $password);
+	}
+
+	public function dataAnyPassword() {
+		return [['password'], [null], ['']];
 	}
 
 	public function dataLoginWithoutPassword() {

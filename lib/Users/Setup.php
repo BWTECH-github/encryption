@@ -29,7 +29,10 @@ declare(strict_types=1);
 namespace OCA\Encryption\Users;
 
 use OCA\Encryption\Crypto\Crypt;
+use OCA\Encryption\Exceptions\PrivateKeyMissingException;
+use OCA\Encryption\Exceptions\PublicKeyMissingException;
 use OCA\Encryption\KeyManager;
+use OCA\Encryption\KeyPairGuard;
 use OCP\ILogger;
 use OCP\IUserSession;
 
@@ -41,7 +44,8 @@ class Setup {
 		private readonly ILogger $logger,
 		?IUserSession $userSession,
 		private readonly Crypt $crypt,
-		private readonly KeyManager $keyManager
+		private readonly KeyManager $keyManager,
+		private readonly KeyPairGuard $keyPairGuard
 	) {
 		$this->user = $userSession !== null && $userSession->isLoggedIn() ? $userSession->getUser()->getUID() : false;
 	}
@@ -56,6 +60,9 @@ class Setup {
 	 * Web-Anmeldung mit echtem Kennwort nicht mehr öffnen. Ohne Kennwort wird
 	 * deshalb nichts angelegt; das holt die nächste Anmeldung mit Kennwort nach.
 	 *
+	 * Meldet sich ein Konto zum ersten Mal an, kommen oft mehrere Anfragen zugleich
+	 * (Desktop-Client). Nur eine legt das Paar an, die anderen warten darauf.
+	 *
 	 * @param string|null $uid user id
 	 * @param string|null $password user password, null/'' bei Anmeldung ohne Kennwort
 	 * @return bool true, wenn der Nutzer danach ein Schlüsselpaar hat
@@ -64,22 +71,30 @@ class Setup {
 		if ($uid === null || $uid === '') {
 			return false;
 		}
-		if (!$this->keyManager->userHasKeys($uid)) {
-			if ($password === null || $password === '') {
-				$this->logger->warning(
-					'No encryption key pair created for user "{uid}": the login carried no password (e.g. OAuth2, OpenID Connect or a token without password). '
-					. 'The key pair is created at the next login with password. Use master key encryption for instances with such logins.',
-					['app' => 'encryption', 'uid' => $uid]
-				);
-				return false;
+		$hasPassword = $password !== null && $password !== '';
+		try {
+			if ($this->keyManager->userHasKeys($uid)) {
+				return true;
 			}
-			return $this->keyManager->storeKeyPair(
-				$uid,
-				$password,
-				$this->crypt->createKeyPair()
-			);
+		} catch (PrivateKeyMissingException | PublicKeyMissingException $e) {
+			// Ein halbes Paar: Vielleicht schreibt eine andere Anfrage gerade die zweite Hälfte
+			if (!$hasPassword) {
+				throw $e;
+			}
 		}
-		return true;
+		if (!$hasPassword) {
+			$this->logger->warning(
+				'No encryption key pair created for user "{uid}": the login carried no password (e.g. OAuth2, OpenID Connect or a token without password). '
+				. 'The key pair is created at the next login with password. Use master key encryption for instances with such logins.',
+				['app' => 'encryption', 'uid' => $uid]
+			);
+			return false;
+		}
+		return $this->keyPairGuard->runExclusively(
+			'user/' . $uid,
+			fn (): bool => $this->keyManager->userHasKeys($uid)
+				|| $this->keyManager->storeKeyPair($uid, $password, $this->crypt->createKeyPair())
+		);
 	}
 
 	/**

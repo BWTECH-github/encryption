@@ -55,6 +55,8 @@ class Encryption implements IEncryptionModule {
 	private string $writeCache = '';
 	private array $accessList = [];
 	private bool $isWriteOperation = false;
+	/** begin() hat den Dateischlüssel mit dem Hauptschlüssel geöffnet, das gespeicherte Schlüsselpaar passt also */
+	private bool $hasValidKeys = false;
 	private IL10N $l;
 	private readonly bool $useMasterPassword;
 
@@ -123,6 +125,7 @@ class Encryption implements IEncryptionModule {
 		$this->accessList = $accessList;
 		$this->user = $user ?? '';
 		$this->isWriteOperation = false;
+		$this->hasValidKeys = false;
 		$this->writeCache = '';
 		$this->useLegacyEncoding = true;
 
@@ -140,6 +143,7 @@ class Encryption implements IEncryptionModule {
 			);
 		} else {
 			$this->fileKey = $this->keyManager->getFileKey($this->path, $this->user);
+			$this->hasValidKeys = $this->useMasterPassword && $this->fileKey !== '';
 		}
 
 		// always use the version from the original file, also part files
@@ -223,6 +227,11 @@ class Encryption implements IEncryptionModule {
 					$result = '';
 				}
 				$this->writeCache = '';
+			}
+			// Mit dem Hauptschlüssel ändert sich an den Schlüsseln einer vorhandenen Datei nichts. Bei jedem Speichern neu
+			// geschrieben, gingen sie bei voller Platte verloren – und mit ihnen die Datei samt allen Fassungen.
+			if ($this->hasValidKeys && $this->keyManager->getEncryptedFileKey($this->path) !== '') {
+				return $result;
 			}
 			$publicKeys = [];
 			if ($this->useMasterPassword === true) {
@@ -374,9 +383,7 @@ class Encryption implements IEncryptionModule {
 
 			$encryptedFileKey = $this->crypt->multiKeyEncrypt($fileKey, $publicKeys);
 
-			$this->keyManager->deleteAllFileKeys($path);
-
-			$this->keyManager->setAllFileKeys($path, $encryptedFileKey);
+			$this->keyManager->replaceAllFileKeys($path, $encryptedFileKey);
 		} else {
 			$this->logger->debug(
 				'no file key found, we assume that the file "{file}" is not encrypted',

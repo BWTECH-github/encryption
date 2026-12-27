@@ -31,6 +31,7 @@ use OC\Files\View;
 use OCA\Encryption\Command\FixEncryptedVersion;
 use OCA\Encryption\Crypto\Crypt;
 use OCA\Encryption\KeyManager;
+use OCA\Encryption\KeyPairGuard;
 use OCA\Encryption\Session;
 use OCA\Encryption\Util;
 use OCP\Files\Config\IMountProvider;
@@ -77,6 +78,7 @@ class FixEncryptedVersionTest extends TestCase {
 		$encryptionSession = new Session(\OC::$server->getSession());
 		$view = new View("/");
 		$encryptionUtil = new Util($view, $crypt, \OC::$server->getLogger(), \OC::$server->getUserSession(), \OC::$server->getConfig(), \OC::$server->getUserManager());
+		$keyPairGuard = new KeyPairGuard(\OC::$server->getLockingProvider(), \OC::$server->getConfig(), \OC::$server->getDatabaseConnection());
 		$keyManager = new KeyManager(
 			\OC::$server->getEncryptionKeyStorage(),
 			$crypt,
@@ -84,9 +86,10 @@ class FixEncryptedVersionTest extends TestCase {
 			\OC::$server->getUserSession(),
 			$encryptionSession,
 			\OC::$server->getLogger(),
-			$encryptionUtil
+			$encryptionUtil,
+			$keyPairGuard
 		);
-		$userSetup = new Setup(\OC::$server->getLogger(), \OC::$server->getUserSession(), $crypt, $keyManager);
+		$userSetup = new Setup(\OC::$server->getLogger(), \OC::$server->getUserSession(), $crypt, $keyManager, $keyPairGuard);
 		$userSetup->setupSystem();
 		\OC::$server->getUserManager()->createUser(self::TEST_ENCRYPTION_VERSION_AFFECTED_USER, 'foo');
 	}
@@ -477,6 +480,32 @@ The file /test_enc_version_affected_user1/files/foo.txt is: OK", $output);
 		$this->assertSame(0, $this->commandTester->getStatusCode());
 		$this->assertStringContainsString("Skipping /$uid/files/kaputt: storage not available", $output);
 		$this->assertStringContainsString("The file /$uid/files/neben-kaputt.txt is: OK", $output);
+	}
+
+	/**
+	 * Eine Datei, die nur als verschlüsselt vermerkt ist, hat keinen Kopf. Das Lesen endet je nach Kern mit einem ValueError
+	 * oder einer Ausnahme samt berichtigtem Eintrag, der Lauf geht in beiden Fällen weiter.
+	 */
+	public function testContinuesAfterAFileWithoutHeader(): void {
+		$uid = self::TEST_ENCRYPTION_VERSION_AFFECTED_USER;
+		\OC::$server->getUserSession()->login($uid, 'foo');
+		$view = new View('/' . $uid . '/files');
+		$view->file_put_contents('a-ohne-kopf.txt', 'wird ersetzt');
+		$view->file_put_contents('b-danach.txt', 'bleibt lesbar');
+		$localFile = $this->userManager->get($uid)->getHome() . '/files/a-ohne-kopf.txt';
+		$this->assertStringStartsWith('HBEGIN', \file_get_contents($localFile));
+		$time = \filemtime($localFile);
+		\file_put_contents($localFile, 'offener Inhalt');
+		\touch($localFile, $time); // sonst berichtigt schon das Einlesen des Ordners die Größe
+		$view->putFileInfo('a-ohne-kopf.txt', ['encrypted' => 1, 'encryptedVersion' => 1, 'size' => 0]);
+		$this->simulateCommandLine();
+
+		$this->commandTester->execute(['user' => $uid]);
+		$output = $this->commandTester->getDisplay();
+
+		$this->assertSame(0, $this->commandTester->getStatusCode());
+		$this->assertMatchesRegularExpression('~Could not read file /[^ ]+/a-ohne-kopf\.txt|/a-ohne-kopf\.txt is: OK~', $output);
+		$this->assertStringContainsString("The file /$uid/files/b-danach.txt is: OK", $output);
 	}
 
 	/**

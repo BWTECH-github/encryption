@@ -29,19 +29,24 @@ use OCA\Encryption\Command\RecreateMasterKey;
 use OCA\Encryption\Crypto\EncryptAll;
 use OCA\Encryption\Factory\EncDecAllFactory;
 use OCA\Encryption\Util;
+use OC\Files\Cache\Cache;
 use OCP\App\IAppManager;
 use OCP\IAppConfig;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Tester\CommandTester;
 use Test\TestCase;
+use Test\Traits\UserTrait;
 
 /**
  * Class RecreateMasterKeyTest
  *
+ * @group DB
+ *
  * @package OCA\Encryption\Tests\Command
  */
-
 class RecreateMasterKeyTest extends TestCase {
+	use UserTrait;
+
 	/** @var View | \PHPUnit\Framework\MockObject\MockObject  */
 	protected $rootView;
 
@@ -71,6 +76,9 @@ class RecreateMasterKeyTest extends TestCase {
 
 	private $commandTester;
 
+	/** @var Cache[] */
+	private $caches = [];
+
 	public function setUp(): void {
 		parent::setUp();
 
@@ -80,6 +88,7 @@ class RecreateMasterKeyTest extends TestCase {
 		->disableOriginalConstructor()->getMock();
 		$this->encUitl = $this->getMockBuilder('OC\Encryption\Util')
 		->disableOriginalConstructor()->getMock();
+		$this->encUitl->method('getKeyStorageRoot')->willReturn('');
 		$this->appManager = $this->getMockBuilder('OCP\App\IAppManager')
 		->disableOriginalConstructor()->getMock();
 		$this->appConfig = $this->getMockBuilder('OCP\IAppConfig')
@@ -105,10 +114,25 @@ class RecreateMasterKeyTest extends TestCase {
 			$this->encUitl,
 			$this->appManager,
 			$this->appConfig,
-			$this->encdecAllFactory
+			$this->encdecAllFactory,
+			\OC::$server->getDatabaseConnection()
 		);
 
 		$this->commandTester = new CommandTester($recreateMasterKeyCommand);
+	}
+
+	public function tearDown(): void {
+		foreach ($this->caches as $cache) {
+			$cache->clear();
+		}
+		\OC_Util::tearDownFS(); // das angelegte Konto lässt sich nur löschen, wenn sein Speicher nicht mehr eingehängt ist
+		parent::tearDown();
+	}
+
+	private function addEncryptedFile(string $storageId, string $path): void {
+		$cache = new Cache($storageId);
+		$this->caches[] = $cache;
+		$cache->put($path, ['size' => 1, 'mtime' => 1, 'mimetype' => 'text/plain', 'encrypted' => true, 'encryptedVersion' => 2]);
 	}
 
 	public function testRecreateMasterKey() {
@@ -129,12 +153,90 @@ class RecreateMasterKeyTest extends TestCase {
 			->willReturn($decryptAll);
 		$this->encdecAllFactory->method('getEncryptAllObj')
 			->willReturn($encryptAll);
+		$this->rootView->expects($this->once())->method('deleteAll')->with('files_encryption');
 
 		$this->commandTester->execute([
 			'--yes' => 'y'
 		]);
 
 		$this->assertEquals(0, $this->commandTester->getStatusCode());
+	}
+
+	public function dataEncryptedFiles() {
+		return [
+			'file' => ['home::recreate_test', 'files/document.odt', false],
+			'version' => ['home::recreate_test', 'files_versions/document.odt.v1700000000', false],
+			'external storage' => ['local::/mnt/recreate_test/', 'document.odt', false],
+			'folder of the user' => ['home::recreate_test', 'files/files_encryption/document.odt', false],
+			'folder on an external storage' => ['local::/mnt/recreate_test/', 'files_encryption/document.odt', false],
+			'key of a file' => ['home::recreate_test', 'files_encryption/keys/files/document.odt/OC_DEFAULT_MODULE/fileKey', true],
+		];
+	}
+
+	/**
+	 * Vorher löschte der Befehl alle Schlüssel, auch wenn sich Dateien nicht entschlüsseln ließen. Diese waren verloren.
+	 *
+	 * @dataProvider dataEncryptedFiles
+	 */
+	public function testKeepsTheMasterKeyWhileFilesNeedIt(string $storageId, string $path, bool $replaced) {
+		$this->addEncryptedFile($storageId, $path);
+		$this->util->method('isMasterKeyEnabled')->willReturn(true);
+		$this->encdecAllFactory->method('getDecryptAllObj')->willReturn($this->createMock(DecryptAll::class));
+		$encryptAll = $this->createMock(EncryptAll::class);
+		$encryptAll->method('createMasterKey')->willReturn(true);
+		$this->encdecAllFactory->method('getEncryptAllObj')->willReturn($encryptAll);
+
+		$this->rootView->expects($this->exactly($replaced ? 1 : 0))->method('deleteAll');
+		$this->appManager->expects($this->exactly($replaced ? 1 : 0))->method('disableApp');
+		$this->util->expects($this->exactly($replaced ? 1 : 0))->method('removeEncryptionAppSettings');
+
+		$this->commandTester->execute(['--yes' => 'y']);
+
+		$this->assertSame($replaced ? 0 : 1, $this->commandTester->getStatusCode());
+		if (!$replaced) {
+			$this->assertStringContainsString("$storageId: $path", $this->commandTester->getDisplay());
+		}
+	}
+
+	public function dataContentOfMarkedFiles() {
+		return [
+			'not encrypted' => ['offener Inhalt', true],
+			'empty' => ['', true],
+			'encrypted' => ['HBEGIN:oc_encryption_module:OC_DEFAULT_MODULE:cipher:AES-256-CTR:HEND', false],
+			'encrypted by ownCloud 7' => [\str_repeat('x', 8168) . '00iv00' . \str_repeat('i', 16) . 'xx' . 'weiter', false],
+			'missing' => [null, false],
+		];
+	}
+
+	/**
+	 * Kerne vor 11.1.5 vermerken die Versionen von Dateien aus der Zeit vor dem Einschalten als verschlüsselt. Ihr Inhalt ist
+	 * offen, der Befehl darf an ihnen nicht für immer scheitern.
+	 *
+	 * @dataProvider dataContentOfMarkedFiles
+	 */
+	public function testOnlyEncryptedContentNeedsTheMasterKey(?string $content, bool $replaced): void {
+		$user = $this->createUser('recreate_content');
+		\OC::$server->getEncryptionManager()->setupStorage();
+		\OC_Util::tearDownFS();
+		\OC_Util::setupFS($user->getUID());
+		$home = \OC\Files\Filesystem::getStorage('/' . $user->getUID() . '/');
+		$file = $user->getHome() . '/files_versions/a.txt.v1700000000';
+		@\mkdir(\dirname($file), 0777, true);
+		if ($content !== null) {
+			\file_put_contents($file, $content);
+		}
+		$this->caches[] = $home->getCache();
+		$home->getCache()->put('files_versions/a.txt.v1700000000', ['size' => 0, 'mtime' => 1, 'mimetype' => 'text/plain', 'encrypted' => true, 'encryptedVersion' => 1]);
+		$this->util->method('isMasterKeyEnabled')->willReturn(true);
+		$this->encdecAllFactory->method('getDecryptAllObj')->willReturn($this->createMock(DecryptAll::class));
+		$encryptAll = $this->createMock(EncryptAll::class);
+		$encryptAll->method('createMasterKey')->willReturn(true);
+		$this->encdecAllFactory->method('getEncryptAllObj')->willReturn($encryptAll);
+		$this->rootView->expects($this->exactly($replaced ? 1 : 0))->method('deleteAll');
+
+		$this->commandTester->execute(['--yes' => 'y']);
+
+		$this->assertSame($replaced ? 0 : 1, $this->commandTester->getStatusCode(), $this->commandTester->getDisplay());
 	}
 
 	public function testMasterKeyRecreateFailed() {
@@ -183,7 +285,8 @@ class RecreateMasterKeyTest extends TestCase {
 			$this->encUitl,
 			$this->appManager,
 			$this->appConfig,
-			$this->encdecAllFactory
+			$this->encdecAllFactory,
+			\OC::$server->getDatabaseConnection()
 		);
 		$application->add($recreateCmd);
 

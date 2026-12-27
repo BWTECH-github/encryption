@@ -39,6 +39,7 @@ use OCA\Encryption\Crypto\Encryption;
 use OCA\Encryption\HookManager;
 use OCA\Encryption\Hooks\UserHooks;
 use OCA\Encryption\KeyManager;
+use OCA\Encryption\KeyPairGuard;
 use OCA\Encryption\Recovery;
 use OCA\Encryption\Session;
 use OCA\Encryption\Users\Setup;
@@ -200,7 +201,20 @@ class Application extends App {
 					$server->getUserSession(),
 					new Session($server->getSession()),
 					$server->getLogger(),
-					$c->query('Util')
+					$c->query('Util'),
+					$c->query(KeyPairGuard::class)
+				);
+			}
+		);
+
+		$container->registerService(
+			KeyPairGuard::class,
+			function (IAppContainer $c) {
+				$server = $c->getServer();
+				return new KeyPairGuard(
+					$server->getLockingProvider(),
+					$server->getConfig(),
+					$server->getDatabaseConnection()
 				);
 			}
 		);
@@ -268,7 +282,8 @@ class Application extends App {
 					$server->getLogger(),
 					$server->getUserSession(),
 					$c->query('Crypt'),
-					$c->query('KeyManager')
+					$c->query('KeyManager'),
+					$c->query(KeyPairGuard::class)
 				);
 			}
 		);

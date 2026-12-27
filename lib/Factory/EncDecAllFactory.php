@@ -32,6 +32,7 @@ use OCA\Encryption\Crypto\Crypt;
 use OCA\Encryption\Crypto\CryptHSM;
 use OCA\Encryption\Crypto\EncryptAll;
 use OCA\Encryption\KeyManager;
+use OCA\Encryption\KeyPairGuard;
 use OCA\Encryption\Session;
 use OCA\Encryption\Users\Setup;
 use OCA\Encryption\Util;
@@ -60,7 +61,8 @@ class EncDecAllFactory {
 		private readonly Session $encSession,
 		private readonly CryptHSM $cryptHSM,
 		private readonly Crypt $crypt,
-		private readonly IUserSession $userSession
+		private readonly IUserSession $userSession,
+		private readonly KeyPairGuard $keyPairGuard
 	) {
 	}
 
@@ -90,9 +92,10 @@ class EncDecAllFactory {
 			$this->userSession,
 			$this->encSession,
 			$this->logger,
-			$this->encUtil
+			$this->encUtil,
+			$this->keyPairGuard
 		);
-		$userSetup = new Setup($this->logger, $this->userSession, $this->getCryptoEngine(), $keyManager);
+		$userSetup = new Setup($this->logger, $this->userSession, $this->getCryptoEngine(), $keyManager, $this->keyPairGuard);
 		return new EncryptAll(
 			$userSetup,
 			$this->userManager,

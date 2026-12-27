@@ -28,6 +28,7 @@ declare(strict_types=1);
 namespace OCA\Encryption\Crypto;
 
 use OC\Encryption\Exceptions\DecryptionFailedException;
+use OC\Files\Stream\Close;
 use OC\Files\View;
 use OCA\Encryption\KeyManager;
 use OCA\Encryption\Users\Setup;
@@ -38,6 +39,7 @@ use OCP\IUserManager;
 use OCP\Mail\IMailer;
 use OCP\Security\ISecureRandom;
 use OCP\Template;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Helper\ProgressBar;
 use Symfony\Component\Console\Helper\QuestionHelper;
 use Symfony\Component\Console\Helper\Table;
@@ -48,6 +50,9 @@ use Symfony\Component\Console\Question\ConfirmationQuestion;
 class EncryptAll {
 	/** @var array */
 	protected array $userPasswords = [];
+
+	/** @var array<string, string> Dateien, die unverschlüsselt geblieben sind, mit dem Grund */
+	protected array $failed = [];
 
 	protected OutputInterface $output;
 
@@ -90,10 +95,13 @@ class EncryptAll {
 
 	/**
 	 * start to encrypt all files
+	 *
+	 * @throws \RuntimeException wenn Dateien unverschlüsselt geblieben sind
 	 */
 	public function encryptAll(InputInterface $input, OutputInterface $output): void {
 		$this->input = $input;
 		$this->output = $output;
+		$this->failed = [];
 
 		$headline = 'Encrypt all files with the ' . Encryption::DISPLAY_NAME;
 		$this->output->writeln("\n");
@@ -131,6 +139,24 @@ class EncryptAll {
 			$this->outputPasswords();
 		}
 		$this->output->writeln("\n");
+		$this->reportFailedFiles();
+	}
+
+	/**
+	 * Fehlschläge nennen und den Lauf als gescheitert melden, die Dateien selbst sind unverändert.
+	 *
+	 * @throws \RuntimeException
+	 */
+	private function reportFailedFiles(): void {
+		if ($this->failed === []) {
+			return;
+		}
+		$this->output->writeln('<error>These files could not be encrypted, they have been left as they are:</error>');
+		foreach ($this->failed as $path => $reason) {
+			$this->output->writeln('    ' . OutputFormatter::escape("$path - $reason"));
+		}
+		$this->output->writeln('');
+		throw new \RuntimeException(\count($this->failed) . ' files are still not encrypted. Solve the problems listed above and run the command again.');
 	}
 
 	/**
@@ -187,7 +213,7 @@ class EncryptAll {
 				$userNo++;
 			}
 		}
-		$progress->setMessage("all files encrypted");
+		$progress->setMessage($this->failed === [] ? 'all files encrypted' : \count($this->failed) . ' files could not be encrypted');
 		$progress->finish();
 	}
 
@@ -233,7 +259,14 @@ class EncryptAll {
 				} else {
 					$progress->setMessage("encrypt files for user $userCount: $path");
 					$progress->advance();
-					if ($this->encryptFile($path) === false) {
+					try {
+						$encrypted = $this->encryptFile($path);
+					} catch (\Throwable $e) {
+						// Eine einzelne Datei darf den Lauf für alle übrigen nicht abbrechen
+						$this->failed[$path] = $e->getMessage() !== '' ? $e->getMessage() : $e::class;
+						continue;
+					}
+					if ($encrypted === false) {
 						$progress->setMessage("encrypt files for user $userCount: $path (already encrypted)");
 						$progress->advance();
 					}
@@ -244,6 +277,11 @@ class EncryptAll {
 
 	/**
 	 * encrypt file
+	 *
+	 * Das Original bleibt unangetastet, bis die verschlüsselte Kopie vollständig ist.
+	 *
+	 * @return bool false, wenn die Datei schon verschlüsselt ist
+	 * @throws \RuntimeException wenn die Kopie nicht zustande kommt
 	 */
 	protected function encryptFile(string $path): bool {
 		$source = $path;
@@ -254,16 +292,50 @@ class EncryptAll {
 			if ($version > 0) {
 				return false;
 			}
-			$this->rootView->copy($source, $target);
-			$this->rootView->rename($target, $source);
-		} catch (DecryptionFailedException $e) {
-			if ($this->rootView->file_exists($target)) {
-				$this->rootView->unlink($target);
+			$this->assertEnoughSpace($source);
+			if (!$this->rootView->copy($source, $target)) {
+				throw new \RuntimeException('Could not write the encrypted copy, there may be no space left on the disk or in the quota of the user');
 			}
+			if (!$this->rootView->rename($target, $source)) {
+				throw new \RuntimeException('Could not replace the file with its encrypted copy');
+			}
+		} catch (DecryptionFailedException $e) {
+			$this->removeEncryptedCopy($target);
 			return false;
+		} catch (\Throwable $e) {
+			$this->removeEncryptedCopy($target);
+			throw $e;
 		}
 
 		return true;
+	}
+
+	/**
+	 * Kerne vor 11.1.5 melden nicht, wenn der Platz für die verschlüsselte Kopie nicht reicht. Dann träte eine
+	 * abgeschnittene Kopie an die Stelle des Originals.
+	 *
+	 * @throws \RuntimeException
+	 */
+	private function assertEnoughSpace(string $path): void {
+		if ($this->coreReportsIncompleteCopies()) {
+			return;
+		}
+		$free = $this->rootView->free_space(\dirname($path));
+		// Ein Block mit 8192 Byte fasst je nach Format mindestens 6072 Byte Inhalt, dazu kommen Kopf und Schlüssel
+		$needed = \max(0, (float)$this->rootView->filesize($path)) * 1.35 + 65536;
+		if (\is_numeric($free) && $free >= 0 && $free < $needed) {
+			throw new \RuntimeException('Not enough space for the encrypted copy on the disk or in the quota of the user');
+		}
+	}
+
+	protected function coreReportsIncompleteCopies(): bool {
+		return \method_exists(Close::class, 'discard');
+	}
+
+	private function removeEncryptedCopy(string $target): void {
+		if ($this->rootView->file_exists($target)) {
+			$this->rootView->unlink($target);
+		}
 	}
 
 	/**
@@ -317,7 +389,7 @@ class EncryptAll {
 			throw new \Exception('Could not open oneTimeEncryptionPasswords.csv for writing');
 		}
 		foreach ($passwords as $pwd) {
-			\fputcsv($fp, $pwd);
+			\fputcsv($fp, $pwd, ',', '"', '\\');
 		}
 		\fclose($fp);
 		$this->output->writeln("\n");
