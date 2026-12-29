@@ -54,6 +54,9 @@ class RecreateMasterKey extends Command {
 	/** @var array<int, IStorage|null> Speicher ohne Entschlüsselung, nach ihrer Nummer im Dateicache */
 	private array $rawStorages = [];
 
+	/** @var array<int, string> Speicher mit verschlüsselten Dateien, die in keinem Konto mehr eingehängt sind, nach ihrer Nummer */
+	private array $unmountedStorages = [];
+
 	public function __construct(
 		protected readonly View $rootView,
 		protected readonly Util $util,
@@ -178,13 +181,15 @@ class RecreateMasterKey extends Command {
 			->innerJoin('fc', 'storages', 'st', $query->expr()->eq('fc.storage', 'st.numeric_id'))
 			->where($query->expr()->gte('fc.encrypted', $query->expr()->literal('1')))
 			->execute();
-		$files = [];
+		$files = $storages = [];
 		while ($row = $result->fetch()) {
 			if (!$this->isKeyFile((string)$row['id'], (string)$row['path']) && $this->isContentEncrypted((int)$row['storage'], (string)$row['path'])) {
 				$files[] = $row['id'] . ': ' . $row['path'];
+				$storages[(int)$row['storage']] = (string)$row['id'];
 			}
 		}
 		$result->free();
+		$this->unmountedStorages = \array_filter($storages, $this->isUnmounted(...), ARRAY_FILTER_USE_BOTH);
 		return $files;
 	}
 
@@ -243,6 +248,23 @@ class RecreateMasterKey extends Command {
 	}
 
 	/**
+	 * Entfernt jemand einen externen Speicher mit „$user“ in den Angaben, bleiben seine Einträge im Dateicache. Seine
+	 * Dateien kann dann niemand mehr entschlüsseln, und der Befehl käme nie weiter. Persönliche Speicher und das
+	 * Datenverzeichnis gehören nicht dazu: Deren Dateien braucht noch jemand, auch wenn sie gerade nicht eingehängt sind.
+	 */
+	private function isUnmounted(string $name, int $storageId): bool {
+		return !\str_starts_with($name, 'home::')
+			&& !\str_starts_with($name, 'object::')
+			&& !$this->isDataDirectory($name)
+			&& \OC::$server->getMountProviderCollection()->getMountCache()->getMountsForStorageId($storageId) === [];
+	}
+
+	private function isDataDirectory(string $storageId): bool {
+		$dataDirectory = \rtrim((string)\OC::$server->getConfig()->getSystemValue('datadirectory', \OC::$SERVERROOT . '/data'), '/');
+		return $storageId === Storage::adjustStorageId('local::' . $dataDirectory . '/');
+	}
+
+	/**
 	 * Schlüsseldateien sind selbst nie verschlüsselt, tragen aus alten Versionen aber manchmal das Kennzeichen. Ein
 	 * Ordner namens files_encryption unter files/ oder auf einem externen Speicher gehört dagegen dem Nutzer.
 	 */
@@ -250,8 +272,7 @@ class RecreateMasterKey extends Command {
 		if (\str_starts_with($storageId, 'home::') || \str_starts_with($storageId, 'object::user:')) {
 			return \str_starts_with($path, 'files_encryption/');
 		}
-		$dataDirectory = \rtrim((string)\OC::$server->getConfig()->getSystemValue('datadirectory', \OC::$SERVERROOT . '/data'), '/');
-		$isRoot = $storageId === Storage::adjustStorageId('local::' . $dataDirectory . '/') || \str_starts_with($storageId, 'object::store:');
+		$isRoot = $this->isDataDirectory($storageId) || \str_starts_with($storageId, 'object::store:');
 		return $isRoot && \preg_match('#^([^/]+/)?files_encryption/#', $path) === 1;
 	}
 
@@ -272,6 +293,16 @@ class RecreateMasterKey extends Command {
 		$output->writeln('Nobody should work on the server meanwhile, switch on the single user mode if necessary.');
 		$output->writeln(OutputFormatter::escape('"occ encryption:fix-encrypted-version <user>" repairs many damaged files. Versions and deleted files that nobody needs any more '
 			. 'can be removed with "occ versions:cleanup <user>" and "occ trashbin:cleanup <user>".'));
+		if ($this->unmountedStorages !== []) {
+			$output->writeln('');
+			$output->writeln('These storages are not mounted for any user, for example because an external storage has been removed:');
+			foreach ($this->unmountedStorages as $id => $name) {
+				$output->writeln('    ' . $id . '  ' . OutputFormatter::escape($name));
+			}
+			$output->writeln(OutputFormatter::escape('If they are gone for good, run "occ files:remove-storage <number>" for each of them. '
+				. 'This removes them from the file list only: files left on such a storage stay encrypted and cannot be opened with the new master key.'));
+			$output->writeln('');
+		}
 		$output->writeln('To keep the existing master key instead, run "occ encryption:encrypt-all".');
 	}
 }

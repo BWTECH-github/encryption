@@ -321,6 +321,12 @@ Beschädigte Dateien repariert oft `occ encryption:fix-encrypted-version
 entfernen `occ versions:cleanup <Benutzer>` und `occ trashbin:cleanup
 <Benutzer>`.
 
+Liegen solche Dateien auf einem externen Speicher, den es nicht mehr gibt, nennt
+der Befehl dessen Nummer (ab 3.0.7). `occ files:remove-storage <Nummer>` nimmt
+ihn aus der Dateiliste, danach läuft der Wechsel durch. Auf dem Speicher selbst
+ändert das nichts: Was dort noch liegt, bleibt verschlüsselt und lässt sich mit
+dem neuen Hauptschlüssel nicht mehr öffnen.
+
 | Option      | Bedeutung                              |
 |-------------|----------------------------------------|
 | `-y, --yes` | Rueckfrage ueberspringen               |

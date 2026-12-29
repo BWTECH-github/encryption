@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.7] - 2026-12-29
+
+### Behoben
+- `occ encryption:recreate-master-key` lehnt den Wechsel ab, solange Dateien noch verschlüsselt sind. Lagen sie auf einem externen Speicher, den jemand entfernt hat (etwa Laufwerke mit `$user` in den Angaben), ging es nicht weiter: Entschlüsseln kann sie niemand mehr, im Dateicache stehen sie noch. Der Befehl nennt solche Speicher jetzt mit ihrer Nummer und dazu `occ files:remove-storage <Nummer>`, womit sie aus der Dateiliste verschwinden.
+
 ## [3.0.6] - 2026-12-27
 
 ### Behoben
