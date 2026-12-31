@@ -28,6 +28,7 @@ namespace OCA\Encryption\Command;
 
 use OC\Files\View;
 use OC\HintException;
+use OCA\Encryption\Util;
 use OCP\Files\IRootFolder;
 use OCP\Files\StorageNotAvailableException;
 use OCP\IUserManager;
@@ -42,7 +43,8 @@ class FixEncryptedVersion extends Command {
 		private readonly IRootFolder $rootFolder,
 		private readonly IUserManager $userManager,
 		private readonly View $view,
-		private readonly IUserSession $userSession
+		private readonly IUserSession $userSession,
+		private readonly Util $util
 	) {
 		parent::__construct();
 	}
@@ -82,6 +84,13 @@ class FixEncryptedVersion extends Command {
 
 		if ($this->userManager->get($user) === null) {
 			$output->writeln("<error>User id $user does not exist. Please provide a valid user id</error>");
+			return 1;
+		}
+
+		if (!$this->util->isMasterKeyEnabled()) {
+			// Dateien mit Benutzerschlüsseln öffnet nur, wer sich mit seinem Kennwort anmeldet. Hier schlüge jeder Versuch
+			// fehl, auch bei gesunden Dateien, und nach einem Abbruch behielte eine davon eine falsche Nummer
+			$output->writeln('<error>This command only works with the master key. Files encrypted with user keys can only be opened by their users.</error>');
 			return 1;
 		}
 

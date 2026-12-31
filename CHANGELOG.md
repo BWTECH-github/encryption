@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.8] - 2026-12-31
+
+### Behoben
+- `occ encryption:fix-encrypted-version` repariert nur Dateien, die mit dem Hauptschlüssel verschlüsselt sind. Mit Benutzerschlüsseln kommt der Befehl an keine Datei heran. Trotzdem probierte er bei jeder, auch bei gesunden, falsche Fassungsnummern durch und meldete „No fix found“. Brach man ihn dabei ab, ließ sich die gerade geprüfte Datei nicht mehr öffnen. Jetzt lehnt er in diesem Fall mit einer Erklärung ab und ändert nichts.
+
 ## [3.0.7] - 2026-12-29
 
 ### Behoben

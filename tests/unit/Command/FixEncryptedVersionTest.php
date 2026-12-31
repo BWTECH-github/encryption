@@ -112,8 +112,34 @@ class FixEncryptedVersionTest extends TestCase {
 		$this->rootFolder = \OC::$server->getRootFolder();
 		$this->userManager = \OC::$server->getUserManager();
 		$this->view = new View("/");
-		$this->fixEncryptedVersion = new FixEncryptedVersion($this->rootFolder, $this->userManager, $this->view, \OC::$server->getUserSession());
+		$this->fixEncryptedVersion = $this->createCommand(true);
 		$this->commandTester = new CommandTester($this->fixEncryptedVersion);
+	}
+
+	private function createCommand(bool $isMasterKeyEnabled): FixEncryptedVersion {
+		$util = $this->createMock(Util::class);
+		$util->method('isMasterKeyEnabled')->willReturn($isMasterKeyEnabled);
+		return new FixEncryptedVersion($this->rootFolder, $this->userManager, $this->view, \OC::$server->getUserSession(), $util);
+	}
+
+	/**
+	 * Mit Benutzerschlüsseln lässt sich ohne Anmeldung keine Datei öffnen. Der Befehl hielte dann jede für beschädigt.
+	 */
+	public function testNothingIsChangedWithUserKeys() {
+		\OC::$server->getUserSession()->login(self::TEST_ENCRYPTION_VERSION_AFFECTED_USER, 'foo');
+		$view = new View('/' . self::TEST_ENCRYPTION_VERSION_AFFECTED_USER . '/files');
+		$view->file_put_contents('healthy.txt', 'a test string');
+		$fileInfo = $view->getFileInfo('healthy.txt');
+		$fileInfo->getStorage()->getCache()->put($fileInfo->getInternalPath(), ['encryptedVersion' => 7, 'encrypted' => 7]);
+
+		$commandTester = new CommandTester($this->createCommand(false));
+		$commandTester->execute(['user' => self::TEST_ENCRYPTION_VERSION_AFFECTED_USER]);
+
+		$this->assertSame(1, $commandTester->getStatusCode());
+		$this->assertStringContainsString('only works with the master key', $commandTester->getDisplay());
+		$this->assertStringNotContainsString('healthy.txt', $commandTester->getDisplay());
+		$this->assertSame(7, $view->getFileInfo('healthy.txt')->getEncryptedVersion());
+		$view->unlink('healthy.txt');
 	}
 
 	/**
